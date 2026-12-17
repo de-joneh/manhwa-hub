@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.54.2
+// @version      3.55.0
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -23,7 +23,7 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
     GM_addValueChangeListener = GM.GM_addValueChangeListener;
-var VERSION = '3.54.2';
+var VERSION = '3.55.0';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -35,6 +35,12 @@ var COVER_W = 600, COVER_H = 800, COVER_Q = 3;
 // Accept (403, „Just a moment…“), dann kamen beim Endlos-Lesen, Wischen und Vorrat keine Bilder
 var HTML_HDR = { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
 var LOG = 'mhub_log', COV = 'mhub_cov', DISC = 'mhub_disc', LIB = 'mhub_lib', ADD = 'mhub_add';
+// Hintergrund-Prüfung (14-pruefen): Aufträge vom Hub, zuletzt geprüft, gefundene Kapitel, gelernte Update-Seiten, Sperre
+var JOBS = 'mhub_jobs', CKAT = 'mhub_ckat', FOUND = 'mhub_found', UPD = 'mhub_upd', BG = 'mhub_bg';
+var BG_ID = Math.random().toString(36).slice(2), bgBusy = false;
+// Kapitelnummer und Serienseite in abgerufenen Seiten (Quellensuche)
+var CHN = /(?:chapter|chap|ch|episode|ep)[-_\/ .]?(\d+(?:[-_.]\d+)?)/i;
+var SERP = /\/(?:series|manga|manhwa|manhua|comics?|title|webtoon)\/[^\/?#]+\/?$/i;
 /* Konstanten, die auch der Hub-Teil (01-hub) braucht: Er endet mit return, bevor die übrigen Dateien ihre var-Zeilen
    ausführen. Funktionen sind dort überall nutzbar (hoisting), Variablen nur, wenn sie hier oben stehen. */
 var CHNUM = /(?:chapter|chap|ch|episode|ep)[-_\/ .]?(\d+(?:[-_.]\d+)?)/;
@@ -47,6 +53,10 @@ var STATUS_WORDS = [[/\b(completed?|finished|ended|abgeschlossen|beendet)\b/i, '
   [/\b(dropped|cancell?ed|discontinued|abgebrochen|eingestellt)\b/i, 'dropped'], [/\b(ongoing|on.?going|publishing|releasing|laufend)\b/i, 'ongoing']];
 // Beschriftung alternativer Namen („Alternative:“, „Associated Names“ …), Gruppe 1 = Doppelpunkt
 var ALT_LABEL = /^(?:alternative(?:\s+(?:titles?|names?))?|alt(?:\.|ernative)?\s*names?|associated\s+names?|other\s+names?|also\s+known\s+as|aka|synonyms?|alternativ(?:e)?\s*(?:titel|namen)?)\b\s*(:)?\s*/i;
+// Karten in Slidern/Karussells (hervorgehoben) und Linktexte, die kein Name sind (09-entdecken; auch der Hub-Teil liest Karten)
+var FEAT_SEL = '[class*="swiper"],[class*="slider"],[class*="carousel"],[class*="featured"],[class*="splide"],[class*="slick"],[class*="embla"],[class*="hero"],[class*="spotlight"]';
+// Linktexte, die kein Name sind (Asura: „Read the Novel“ neben einer Serie, die es auch als Roman gibt)
+var GENERIC_T = /^(?:(?:read|start reading|continue reading|view|go to|open)(?: the)? (?:novel|manga|manhwa|manhua|comic|series|now|more|first|latest|chapter.*)|read more|show more|all chapters|details|more)$/i;
 function cutEnd(t) { return /(\.\.\.|…)\s*$/.test(t); }
 /* Eine Serie unter einer Adresse: Asura verlinkt dieselbe Serie mal mit, mal ohne Kennung am Ende („overgeared-bd5bdaf8“
    und „overgeared“), beide funktionieren. Die Kennung (8 Hex-Zeichen mit Ziffer und Buchstabe) fällt weg. Kapitel-Adressen
@@ -296,13 +306,15 @@ function token(forClipboard) {
   var c = Object.keys(cv).filter(function (k) { return !cv[k].ack && (!forClipboard || (cv[k].sent || 0) < 2); })
     .map(function (k) { return { url: k, img: cv[k].img, title: cv[k].title, q: cv[k].q || 0 }; });
   var dd = get(DISC), d = Object.keys(dd).filter(function (k) { return !dd[k].ack; }).slice(0, forClipboard ? 30 : 150)
-    .map(function (k) { var e = dd[k]; return { url: k, title: e.title, rating: e.rating, ch: e.ch, chUrl: e.chUrl, img: e.img, site: e.site, g: e.g, desc: e.desc, type: e.type, rel: e.rel, ss: e.ss || '', q: e.q || 0, feat: e.feat || 0, alt: e.alt || [], iu: e.iu || '', lk: e.lk || null, lkp: e.lkp || 0, lkt: e.lkt || 0 }; });
+    .map(function (k) { var e = dd[k]; return { url: k, title: e.title, rating: e.rating, ch: e.ch, chUrl: e.chUrl, img: e.img, site: e.site, g: e.g, desc: e.desc, type: e.type, rel: e.rel, ss: e.ss || '', q: e.q || 0, feat: e.feat || 0, alt: e.alt || [], iu: e.iu || '', lk: e.lk || null, lkp: e.lkp || 0, lkt: e.lkt || 0, nv: e.nv || '' }; });
   var a = forClipboard ? [] : Object.keys(get(ADD));
   var rr = get('mhub_rate'), r = Object.keys(rr).map(function (k) { return { k: k, r: rr[k].r, t: rr[k].t }; });
   // Eingelernte Profile, die der Hub noch nicht hat; Selbsttest der Profile (beides nur im Hub, nicht beim Kopieren)
   var lp = forClipboard ? [] : gmList(P_MINE), ph = forClipboard ? null : get(P_HEALTH);
-  if (!p.length && !c.length && !d.length && !a.length && !r.length && !lp.length) return '';
-  return 'MHUB2:' + btoa(unescape(encodeURIComponent(JSON.stringify({ p: p, c: c, d: d, a: a, r: r, n: n, ph: ph, lp: lp }))));
+  // Im Hintergrund gefundene Kapitel (ab 3.55), nur an den Hub
+  var fd = forClipboard ? {} : get(FOUND), f = Object.keys(fd).map(function (k) { return { id: k, max: fd[k].n, url: fd[k].url, lk: fd[k].lk || null }; });
+  if (!p.length && !c.length && !d.length && !a.length && !r.length && !lp.length && !f.length) return '';
+  return 'MHUB2:' + btoa(unescape(encodeURIComponent(JSON.stringify({ p: p, c: c, d: d, a: a, r: r, n: n, ph: ph, lp: lp, f: f }))));
 }
 
 /* ---------- Seiten-Profile ----------
@@ -318,7 +330,7 @@ function token(forClipboard) {
    Pro Seite gilt das neueste (geprüft- bzw. eingelernt-Datum, dann Version): so lassen sich umgebaute Seiten ohne
    Skript-Update nachziehen, und ein neueres mitgeliefertes Profil löst ein älteres eingelerntes ab. Ob die Profile noch
    passen, merkt sich das Skript (mhub_phealth) und meldet es mit dem Lesestand an den Hub. Abgeschaltet: mhub_siteoff. */
-var PROFILES = [{"id":"asura","name":"Asura Scans","v":1,"checked":"2026-10-12","match":["asura"],"search":"/browse?search={q}","series":{"title":"article h1","desc":"#description-text","alt":"#alt-titles","genres":"a[href*='/browse?genres=']"},"chapters":{"link":"a[href*='/chapter/']"}},{"id":"thunder","name":"Thunder Scans","v":1,"checked":"2026-10-12","match":["thunder"],"search":"/?s={q}","series":{"title":"h1.entry-title","desc":".entry-content[itemprop='description']","alt":".alternative, .seriestualt","genres":".mgen a, .seriestugenre a","status":".imptdt"},"chapters":{"link":"#chapterlist li a, .eplister li a","date":".chapterdate","lock":".fa-coins, .fa-lock"},"pages":{"img":"#readerarea img"}},{"id":"vortex","name":"Vortex Scans","v":1,"checked":"2026-10-12","match":["vortex"],"search":"/series/?searchTerm={q}","chapters":{"lock":".paid-chapter-row"}}];
+var PROFILES = [{"id":"asura","name":"Asura Scans","v":2,"checked":"2026-12-17","match":["asura"],"search":"/browse?search={q}","latest":"/comics","series":{"title":"article h1","desc":"#description-text","alt":"#alt-titles","genres":"a[href*='/browse?genres=']"},"chapters":{"link":"a[href*='/chapter/']"}},{"id":"thunder","name":"Thunder Scans","v":1,"checked":"2026-10-12","match":["thunder"],"search":"/?s={q}","series":{"title":"h1.entry-title","desc":".entry-content[itemprop='description']","alt":".alternative, .seriestualt","genres":".mgen a, .seriestugenre a","status":".imptdt"},"chapters":{"link":"#chapterlist li a, .eplister li a","date":".chapterdate","lock":".fa-coins, .fa-lock"},"pages":{"img":"#readerarea img"}},{"id":"vortex","name":"Vortex Scans","v":1,"checked":"2026-10-12","match":["vortex"],"search":"/series/?searchTerm={q}","chapters":{"lock":".paid-chapter-row"}}];
 var P_LIST = 'mhub_profiles', P_MINE = 'mhub_learned', P_OFF = 'mhub_siteoff', P_HEALTH = 'mhub_phealth';
 var pMerged = null, pMergedRaw = null, pDocs = new WeakMap();
 // Liste aus dem GM-Speicher (Kaputtes = leer); gmWords nur Texte
@@ -439,139 +451,20 @@ function profLocked(a) {
 if (isHub || topMode) {
   var send = function () { var t = token(false); if (t) post(t); };
   var checking = false;
-  var escRe = function (s) { return s.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'); };
-  var pattern = function (tpl) {
-    var path = tpl.replace(/^https?:\/\/[^\/]+/, ''), origin = tpl.slice(0, tpl.length - path.length);
-    var parts = path.split('{n}');
-    var rx = escRe(parts[0]).replace(/-([a-z0-9]{8})\//, function (m, g) { return /\d/.test(g) ? '-[a-z0-9]{8}/' : m; });
-    return { re: new RegExp(rx + '(\\d+(?:[.-]\\d+)?)(?!\\d)', 'gi'), origin: origin, after: parts[1] || '' };
-  };
-  var seriesPage = function (tpl) {
-    var m = tpl.match(/^(https?:\/\/[^\/]+\/(?:series|manga|manhwa|manhua|comics?|title|webtoon|novels?)\/[^\/]+)\//i);
-    return m ? m[1] : null;
-  };
-  var fetchText = function (url, cb) {
-    GM_xmlhttpRequest({ method: 'GET', url: url, timeout: 15000, headers: HTML_HDR,
-      // fin: Adresse nach Weiterleitungen (umgezogene Seite), st: Status
-      onload: function (r) { cb(r.status >= 200 && r.status < 300 ? String(r.responseText || '') : null, r.finalUrl || url, r.status); },
-      onerror: function () { cb(null, url, 0); }, ontimeout: function () { cb(null, url, 0); } });
-  };
-  var scan = function (text, pt) {
-    var best = null, m;
-    text = text.replace(/\\\//g, '/');
-    pt.re.lastIndex = 0;
-    while ((m = pt.re.exec(text))) {
-      var n = parseFloat(m[1].replace('-', '.'));
-      if (!isNaN(n) && n < 100000 && (!best || n > best.n)) best = { n: n, url: pt.origin + m[0] + pt.after };
-    }
-    return best;
-  };
-  // Bezahlte Kapitel auf einer abgerufenen Serienseite (nur wenn der Text überhaupt danach aussieht: spart das Zerlegen)
-  var lockOfPage = function (t, page) {
-    if (!/premium|locked|lock|coin|paid|accessible|early_?access/i.test(t)) return {};
-    var doc = null; try { doc = bindProfile(new DOMParser().parseFromString(t, 'text/html'), page); } catch (e) { return {}; }
-    return lockedChapters(doc, page);
-  };
-  /* Umgezogene Seite (Asura: asuracomic.net/series/… → asurascans.com/comics/…, alte Adressen landen auf der Startseite):
-     Serie auf der neuen Seite über deren Suche wiederfinden (findOn, Name aus der alten Adresse). Das Ergebnis trägt die
-     neue Kapitel-Adresse; daraus macht der Hub die neue Vorlage der Quelle, danach geht die Prüfung wieder direkt. */
-  var relocate = function (j, to, cb) {
-    var sp = seriesPage(j.tpl), name = sp ? decodeURIComponent(sp.split('/').pop()).replace(/-[a-z0-9]{6,10}$/i, function (m) { return /\d/.test(m) ? '' : m; }).replace(/[-_]+/g, ' ').trim() : '';
-    var o = ''; try { o = new URL(to).origin; } catch (e) {}
-    if (!name || !o || siteOff(o)) return cb(null);
-    findOn([name], { origin: o, host: hostOfU(o) }, function (r) {
-      var last = r && r.ch.length ? r.ch[r.ch.length - 1] : null;
-      cb(last ? { n: last[0], url: last[1], lk: r.lk || null } : null);
-    });
-  };
-  var checkOne = function (j, cb) {
-    var sp = seriesPage(j.tpl), pt = pattern(j.tpl), urls = [sp, j.latest].filter(Boolean), i = 0, moved = '';
-    (function step() {
-      if (i >= urls.length) return moved ? relocate(j, moved, cb) : cb(null);
-      var u = urls[i++];
-      fetchText(u, function (t, fin, st) {
-        var b = t ? scan(t, pt) : null;
-        if (b) { if (u === sp) b.lk = lockOfPage(t, sp); return cb(b); }
-        // Weitergeleitet auf eine andere Seite, oder die Serienseite gibt es hier nicht mehr (404)
-        if (!moved && fin && hostOfU(fin) && hostOfU(fin) !== hostOfU(u)) moved = fin;
-        else if (!moved && u === sp && st === 404) moved = u;
-        step();
-      });
-    })();
-  };
   var runCheck = function (jobs) {
     if (checking || !Array.isArray(jobs)) return;
+    // Automatische Suche (a): was der Hintergrund gerade erst geprüft hat, auslassen (ab 3.55)
+    var ck0 = get(CKAT), now = Date.now();
+    jobs = jobs.filter(function (j) { return j && (!j.a || now - (ck0[j.id] || 0) > (+j.iv || 0)); });
     checking = true;
     var i = 0;
     (function next() {
       if (i >= jobs.length) { checking = false; post('MHUB-CHECKEND:' + JSON.stringify({ total: jobs.length })); return; }
       var j = jobs[i++];
       checkOne(j, function (b) {
+        var ck = get(CKAT); ck[j.id] = Date.now(); put(CKAT, ckTrim(ck));
         post('MHUB-FOUND:' + JSON.stringify({ id: j.id, max: b ? b.n : null, url: b ? b.url : null, lk: b && b.lk ? b.lk : null, done: i, total: jobs.length }));
         setTimeout(next, 900);
-      });
-    })();
-  };
-  // Serie auf anderen Scan-Seiten suchen (MHUB-FIND): Suchseite abrufen, Treffer mit dem passendsten Titel wählen,
-  // dessen Kapitel-Links an den Hub schicken. Nur eigene Hilfen: die Variablen der Scan-Seiten-Teile gibt es hier nicht.
-  var keyT = function (t) { return String(t || '').toLowerCase().replace(/&[a-z]+;/g, ' ').replace(/[^a-z0-9]+/g, ''); };
-  var wordsT = function (t) { return String(t || '').toLowerCase().split(/[^a-z0-9]+/).filter(function (w) { return w.length > 1; }); };
-  var titleScore = function (a, b) {
-    var ka = keyT(a), kb = keyT(b); if (!ka || !kb) return 0;
-    if (ka === kb) return 1;
-    if (Math.min(ka.length, kb.length) >= 8 && (ka.indexOf(kb) > -1 || kb.indexOf(ka) > -1)) return 0.9;
-    var wa = wordsT(a), wb = wordsT(b), hit = wa.filter(function (w) { return wb.indexOf(w) > -1; }).length;
-    return hit / Math.max(wa.length, wb.length, 1);
-  };
-  var CHN = /(?:chapter|chap|ch|episode|ep)[-_\/ .]?(\d+(?:[-_.]\d+)?)/i;
-  var SERP = /\/(?:series|manga|manhwa|manhua|comics?|title|webtoon)\/[^\/?#]+\/?$/i;
-  var hostOfU = function (u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return ''; } };
-  var absU = function (h, base) { try { var u = new URL(h, base); return u.origin + u.pathname; } catch (e) { return ''; } };
-  // Links auf Serienseiten derselben Seite, mit allen Namen, die dabei stehen (Linktext, title, Bild-alt)
-  var seriesHits = function (doc, base, host) {
-    var out = {};
-    [].forEach.call(doc.querySelectorAll('a[href]'), function (a) {
-      var u = absU(a.getAttribute('href'), base); if (!u || hostOfU(u) !== host) return;
-      var p = new URL(u).pathname; if (!SERP.test(p) || CHN.test(p)) return;
-      u = u.replace(/\/$/, '');
-      var img = a.querySelector('img'), names = [a.getAttribute('title'), (a.textContent || '').replace(/\s+/g, ' ').trim(), img && img.getAttribute('alt')];
-      out[u] = (out[u] || []).concat(names.filter(function (x) { return x && x.length < 200; }));
-    });
-    return out;
-  };
-  // Kapitel-Links einer Serienseite: Links (und Adressen im Seitentext) mit Kapitelnummer, die zur Serie gehören
-  var chaptersOf = function (html, page) {
-    var doc = bindProfile(new DOMParser().parseFromString(html, 'text/html'), page), host = hostOfU(page), base = slugBase(page), found = {}, nov = docNovel(doc);
-    seriesChapters(doc, page).forEach(function (c) { if (c.n < 100000 && !found[c.n]) found[c.n] = c.u; });
-    // Seiten, die die Liste erst im Browser zeichnen: Kapitel-Adressen im Seitentext (Next.js-Daten)
-    var t = html.replace(/\\+\//g, '/'), re = /(?:https?:\/\/[^"'\s<>\\]+)?\/[^"'\s<>\\]*(?:chapter|chap|ch|episode|ep)[-_\/ .]?\d+(?:[-_.]\d+)?\/?/gi, m;
-    while ((m = re.exec(t))) {
-      var u = absU(m[0], page), n = u && hostOfU(u) === host && slugIn(u, base) && sameKind(u, page, nov) ? chOf(u) : null;
-      if (n != null && n < 100000 && !found[n]) found[n] = u;
-    }
-    return Object.keys(found).map(function (n) { return [+n, found[n]]; }).sort(function (a, b) { return a[0] - b[0]; });
-  };
-  var findOn = function (titles, site, cb) {
-    // Suchadresse laut Profil zuerst, dann die üblichen
-    var q = encodeURIComponent(titles[0]), p = profileFor(site.origin), tpl = p && pick(p, 'search'), i = 0;
-    var urls = (tpl ? [site.origin + tpl.split('{q}').join(q)] : []).concat([site.origin + '/?s=' + q, site.origin + '/series?name=' + q, site.origin + '/search?q=' + q])
-      .filter(function (u, k, a) { return a.indexOf(u) === k; });
-    (function step() {
-      if (i >= urls.length) return cb(null);
-      var su = urls[i++];
-      fetchText(su, function (html) {
-        if (!html) return step();
-        var hits = seriesHits(bindProfile(new DOMParser().parseFromString(html, 'text/html'), su), su, site.host), best = null;
-        Object.keys(hits).forEach(function (u) {
-          var sc = 0, slugName = u.split('/').pop().replace(/-[a-z0-9]{8}$/, '').replace(/[-_]+/g, ' ');
-          hits[u].concat([slugName]).forEach(function (nm) { titles.forEach(function (t) { sc = Math.max(sc, titleScore(nm, t)); }); });
-          if (sc >= 0.6 && (!best || sc > best.sc)) best = { u: u, sc: sc, name: hits[u][0] || slugName };
-        });
-        if (!best) return step();
-        fetchText(best.u, function (page) {
-          var ch = page ? chaptersOf(page, best.u) : [];
-          cb(ch.length ? { page: best.u, title: best.name, ch: ch.slice(-3000), lk: lockOfPage(page, best.u) } : null);
-        });
       });
     })();
   };
@@ -676,10 +569,16 @@ if (isHub || topMode) {
       var first = !GM_getValue(LIB, ''); GM_setValue(LIB, d.slice(9)); if (first) send();
     }
     else if (d.indexOf('MHUB-KNOWN:') === 0) GM_setValue('mhub_known', d.slice(11));
+    // Was im Hintergrund geprüft werden soll (ab 3.55): [{id, tpl, latest, max, iv, t}]
+    else if (d.indexOf('MHUB-JOBS:') === 0) { try { var jl = JSON.parse(d.slice(10)); if (Array.isArray(jl)) GM_setValue(JOBS, JSON.stringify(jl.slice(0, 3000))); } catch (err) {} }
+    else if (d === 'MHUB-BGNOW') bgTick(true);
     else if (d.indexOf('MHUB-ACK:') === 0) {
       try {
-        var urls = JSON.parse(d.slice(9)), cv = get(COV), dv = get(DISC), ad = get(ADD), ch = false, ch2 = false, ch3 = false;
+        var urls = JSON.parse(d.slice(9)), cv = get(COV), dv = get(DISC), ad = get(ADD), fd = get(FOUND), ch = false, ch2 = false, ch3 = false, ch4 = false;
         urls.forEach(function (u) {
+          // Gefundenes Kapitel übernommen: „f:<id>:<n>“
+          var fm = /^f:(.+):([\d.]+)$/.exec(u);
+          if (fm) { if (fd[fm[1]] && fd[fm[1]].n <= +fm[2]) { delete fd[fm[1]]; ch4 = true; } return; }
           if (cv[u] && !cv[u].ack) { cv[u].ack = true; ch = true; }
           // Der Hub hat das Bild: hier nicht weiter aufheben, sonst wird der Speicher groß und langsam
           if (dv[u] && (!dv[u].ack || dv[u].img)) { dv[u].ack = true; delete dv[u].img; ch2 = true; }
@@ -688,6 +587,7 @@ if (isHub || topMode) {
         if (ch) put(COV, cv);
         if (ch2) put(DISC, dv);
         if (ch3) put(ADD, ad);
+        if (ch4) put(FOUND, fd);
       } catch (err) {}
     }
     else if (d.indexOf('MHUB-CHECK:') === 0) { try { runCheck(JSON.parse(d.slice(11))); } catch (err) {} }
@@ -706,6 +606,7 @@ if (isHub || topMode) {
     GM_addValueChangeListener(DISC, function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener(ADD, function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener('mhub_rate', function (n, o, v, remote) { if (remote) send(); });
+    GM_addValueChangeListener(FOUND, function (n, o, v, remote) { if (remote) send(); });
   }
   if (isHub) {
     post('MHUB-CORE:' + VERSION); send();
@@ -714,6 +615,8 @@ if (isHub || topMode) {
     // Was beim Stöbern noch nicht abgerufen wurde, hier im offenen Hub weiter abarbeiten
     var dqKick = function () { if (!document.hidden && dqGet().length) runDisc(); };
     setTimeout(dqKick, 3000);
+    // Neue Kapitel und Serien auch im offenen Hub regelmäßig (Update-Seiten, fällige Serien)
+    setTimeout(bgTick, 12000); setInterval(bgTick, 60000);
     document.addEventListener('visibilitychange', dqKick);
     if (GM_addValueChangeListener) GM_addValueChangeListener(DQ, function (n, o, v, remote) { if (remote) setTimeout(dqKick, 2000); });
   }
@@ -726,6 +629,8 @@ if (isHub || topMode) {
     };
     var tries = 0, pt = setInterval(function () { if (hubWin || ++tries > 30) { clearInterval(pt); return; } ping(window, 0); }, 1500);
     document.addEventListener('visibilitychange', function () { if (!document.hidden) { hubWin = null; tries = 0; ping(window, 0); } });
+    // Nur auf der Seite des Hubs (ohne Rückfrage: auf anderen Claude-Seiten nichts tun)
+    if (location.pathname.indexOf(HUB_ID) >= 0 || hubList().indexOf(location.origin + location.pathname) >= 0) { setTimeout(bgTick, 12000); setInterval(bgTick, 60000); }
   }
   return;
 }
@@ -1950,20 +1855,19 @@ function slugIn(u, base) {
 }
 function chOf(u) { var m = pathOf(u).toLowerCase().match(CHNUM); return m ? parseFloat(m[1].replace(/[-_]/, '.')) : null; }
 function isSeriesUrl(u) { var p = pathOf(u); return !!p && SERIES.test(p) && !CH.test(p.toLowerCase()); }
-function onlySeries(el, key, base) {
+function onlySeries(el, key, base, pageUrl) {
   var as = el.querySelectorAll('a[href]');
   for (var i = 0; i < as.length; i++) {
-    var u = absUrl(as[i].getAttribute('href'));
+    var u = absUrl(as[i].getAttribute('href'), pageUrl);
+    // Roman-Knopf („Read the Novel“) gehört zur Karte des Comics, ist aber eine andere Serie: nicht mitzählen
+    if (novelLinkOf(as[i], u, key)) continue;
     if (isSeriesUrl(u)) { if (canonUrl(u.replace(/\/$/, '')) !== key) return false; }
     else if (chOf(u) != null && !slugIn(u, base)) return false;
   }
   return true;
 }
-var FEAT_SEL = '[class*="swiper"],[class*="slider"],[class*="carousel"],[class*="featured"],[class*="splide"],[class*="slick"],[class*="embla"],[class*="hero"],[class*="spotlight"]';
 // Titel aus einer Karte säubern: Art-Abzeichen vorne („manhwa …“), „Chapter 143 …“ hinten (auch angeklebt wie
 // „BraveChapter 12“) und eine Wertung am Ende („… 9.5“) gehören nicht zum Namen
-// Linktexte, die kein Name sind (Asura: „Read the Novel“ neben einer Serie, die es auch als Roman gibt)
-var GENERIC_T = /^(?:(?:read|start reading|continue reading|view|go to|open)(?: the)? (?:novel|manga|manhwa|manhua|comic|series|now|more|first|latest|chapter.*)|read more|show more|all chapters|details|more)$/i;
 function cleanCardTitle(t) {
   t = String(t || '').replace(/\s+/g, ' ').trim();
   if (GENERIC_T.test(t)) return '';
@@ -1978,19 +1882,48 @@ function spacedText(el) {
   while ((n = w.nextNode())) out.push(n.nodeValue);
   return out.join(' ').replace(/\s+/g, ' ').trim();
 }
-function scrapeCards() {
-  var map = {}, out = [];
-  document.querySelectorAll('a[href]').forEach(function (a) {
-    var u = absUrl(a.getAttribute('href'));
-    if (!isSeriesUrl(u) || new URL(u).hostname !== location.hostname) return;
+/* „Read the Novel“ (Asura): Knopf in der Karte bzw. auf der Serienseite eines Comics, der zum Roman derselben Serie führt
+   (Serienseite /novels/<name> oder gleich ein Kapitel /novels/<name>/chapter/N). Ergebnis: Adresse der Roman-Serie, sonst ''.
+   Nur bei einem Comic (key); ein Roman-Link ohne passenden Text zählt nur, wenn er so heißt wie der Comic. */
+var NOVEL_BTN = /^\s*(?:read|lies|zum)?\s*(?:the|den)?\s*(?:light |web )?(?:novel|roman)\s*(?:lesen|version)?\s*[›»>→]?\s*$/i;
+function novelSeriesUrl(u) {
+  var m = String(u || '').match(/^(https?:\/\/[^\/]+\/(?:[^\/?#]+\/)*?novels?\/[^\/?#]+)/i);
+  return m ? canonUrl(m[1]) : '';
+}
+function novelLinkOf(a, u, key) {
+  if (!key || isNovelUrl(key) || !isNovelUrl(u)) return '';
+  var nv = novelSeriesUrl(u); if (!nv || hostOf(nv) !== hostOf(key)) return '';
+  var t = (a.textContent || '').replace(/\s+/g, ' ').trim();
+  if (NOVEL_BTN.test(t) || GENERIC_T.test(t)) return nv;
+  var kb = slugBase(key).replace(/-novel$/, ''), nb = slugBase(nv).replace(/-novel$/, '');
+  return kb && nb && (kb === nb || nb.indexOf(kb) === 0 || kb.indexOf(nb) === 0) ? nv : '';
+}
+// Roman zu einer Comic-Serienseite (offene oder abgerufene Seite)
+function docNovelLink(doc, page) {
+  if (!doc || isNovelUrl(page)) return '';
+  var as = doc.querySelectorAll('a[href]');
+  for (var i = 0; i < as.length; i++) {
+    if (as[i].closest('nav,header,footer,[class*="menu"],[class*="recommend"],[class*="related"]')) continue;
+    var nv = novelLinkOf(as[i], absUrl(as[i].getAttribute('href'), page), page);
+    if (nv) return nv;
+  }
+  return '';
+}
+/* Serienkarten einer Übersicht. root/pageUrl: die offene Seite oder eine abgerufene (Update-Seiten im Hintergrund) */
+function scrapeCards(root, pageUrl) {
+  root = root || document; pageUrl = pageUrl || location.href;
+  var map = {}, out = [], host = hostOf(pageUrl), body = root.body || root, own = root === document;
+  root.querySelectorAll('a[href]').forEach(function (a) {
+    var u = absUrl(a.getAttribute('href'), pageUrl);
+    if (!isSeriesUrl(u) || hostOf(u) !== host) return;
     var k = canonUrl(u.replace(/\/$/, '')); (map[k] = map[k] || []).push(a);
   });
   Object.keys(map).forEach(function (k) {
     var as = map[k], base = slugBase(k), card = null;
     for (var j = 0; j < as.length && !card; j++) {
       var el = as[j];
-      for (var i = 0; i < 6 && el && el !== document.body; i++) {
-        if (!onlySeries(el, k, base)) break;
+      for (var i = 0; i < 6 && el && el !== body; i++) {
+        if (!onlySeries(el, k, base, pageUrl)) break;
         if (el.tagName === 'IMG' || el.querySelector('img')) card = el;
         el = el.parentElement;
       }
@@ -1999,7 +1932,7 @@ function scrapeCards() {
     // Titel: Überschrift der Karte, sonst title-Attribut, Alt-Text des Bildes, sonst der längste Linktext (gesäubert)
     var img = card.tagName === 'IMG' ? card : card.querySelector('img'), title = '';
     // Ohne <img>: Cover als Hintergrundbild der Karte (manche Seiten)
-    var bg = ''; if (!img && card.querySelectorAll) { var bgEl = [card].concat([].slice.call(card.querySelectorAll('[style*="background"],[data-bg],[data-background]'))).filter(function (x) { return bgUrl(x); })[0]; if (bgEl) bg = absUrl(bgUrl(bgEl)); }
+    var bg = ''; if (!img && card.querySelectorAll) { var bgEl = [card].concat([].slice.call(card.querySelectorAll('[style*="background"],[data-bg],[data-background]'))).filter(function (x) { return bgUrl(x); })[0]; if (bgEl) bg = absUrl(bgUrl(bgEl), pageUrl); }
     // Erst echte Überschriften: ein Rahmen mit „title“ in der Klasse kann Wertung und Art mit enthalten (Vortex: „… 8“)
     var head = card.querySelector && (card.querySelector('h1,h2,h3,h4,h5') || card.querySelector('[class*="title"],[class*="name"]'));
     var cands = [head ? spacedText(head) : ''];
@@ -2013,17 +1946,28 @@ function scrapeCards() {
     while ((m = re.exec(text))) { var v = parseFloat(m[1].replace(',', '.')); if (v > 0 && v <= 10) { rating = v; break; } }
     // Roman (Adresse oder „[Novel]“ im Titel) geht vor: ein „Manhwa“-Abzeichen daneben gehört oft zu einer Empfehlung
     var nov = isNovelPage(k, title), type = nov ? 'Novel' : badgeType(card);
-    var chN = null, chU = null, chA = null;
+    var chN = null, chU = null, chA = null, nv = '';
     card.querySelectorAll('a[href]').forEach(function (a) {
-      var u = absUrl(a.getAttribute('href')), n = chOf(u);
+      var u = absUrl(a.getAttribute('href'), pageUrl), n = chOf(u);
+      if (!nov && !nv) nv = novelLinkOf(a, u, k);
       if (n != null && sameKind(u, k, nov) && (chN == null || n > chN)) { chN = n; chU = u; chA = a; }
     });
+    // Datum des neuesten Kapitels (Update-Seiten: „5 days ago“)
+    var sib = chA && chA.nextElementSibling;
+    var cd = chA ? chapterDate(chA) || (sib && !sib.querySelector('a') && sib.tagName !== 'A' ? parseDate(textOf(sib)) : 0) : 0;
     // Karte zeigt beim neuesten Kapitel ein Schloss/Münzen (Thunder): nur dieses Kapitel als bezahlt melden
     var clk = null; if (chA && lockOfLink(chA)) { clk = {}; clk[String(chN)] = 0; }
     // Steht die Karte in einem Slider/Karussell (oben auf der Startseite der Scan-Seite), ist sie gerade hervorgehoben
     var feat = !!(card.closest && card.closest(FEAT_SEL));
-    out.push({ url: k, title: title.slice(0, 120), rating: rating, ch: chN, chUrl: chU, type: type, feat: feat, lk: clk,
-      imgSrc: img ? fitSrc(img, feat ? 900 : 600) : bg, imgRaw: img ? (img.currentSrc || img.src || img.getAttribute('data-src') || '') : '' });
+    out.push({ url: k, title: title.slice(0, 120), rating: rating, ch: chN, chUrl: chU, type: type, feat: feat, lk: clk, cd: cd, nv: nv,
+      imgSrc: img ? (own ? fitSrc(img, feat ? 900 : 600) : imgAbs(imgAttr(img), pageUrl)) : bg, imgRaw: img ? (own ? img.currentSrc || img.src || img.getAttribute('data-src') || '' : imgAbs(img.getAttribute('src') || '', pageUrl)) : '' });
+  });
+  // Den Roman hinter „Read the Novel“ ebenfalls als Fund (Titel vorerst vom Comic; die Serienseite liefert später den echten)
+  var have = {}; out.forEach(function (c) { have[c.url] = 1; });
+  out.slice().forEach(function (c) {
+    if (!c.nv || have[c.nv]) return;
+    have[c.nv] = 1;
+    out.push({ url: c.nv, title: c.title + ' (Novel)', rating: null, ch: null, chUrl: null, type: 'Novel', feat: false, lk: null, cd: 0, nv: '', imgSrc: '', imgRaw: '', of: c.url });
   });
   return out;
 }
@@ -2073,6 +2017,8 @@ function fromDoc(c, doc, cb) {
     else if (e.type === 'Novel' && c.type && c.type !== 'Novel') e.type = c.type;
     e.ss = siteStatus(doc) || jsonStatus(doc);
     e.alt = altNames(doc);
+    // „Read the Novel“ auf der Serienseite eines Comics
+    e.nv = docNovelLink(doc, c.url) || c.nv || '';
     // Bezahlte Kapitel (vollständige Sicht der Serienseite: ersetzt im Hub, was vorher bekannt war)
     e.lk = lockedChapters(doc, c.url); e.lkt = Date.now();
   }
@@ -2176,9 +2122,9 @@ function refreshRel() {
   relDoneFor = path;
   var list = Object.keys(rel).map(function (n) { return [parseFloat(n), rel[n]]; }).sort(function (a, b) { return a[0] - b[0]; }).slice(-20);
   var desc = fullDesc(document), hg = headGenres(document), ss = siteStatus(document) || jsonStatus(document), alt = altNames(document);
-  var lk = lockedChapters(document, self);
+  var lk = lockedChapters(document, self), nv = docNovelLink(document, self);
   if (!hg.length && !(e.g && e.g.length)) hg = jsonGenres(document);
-  var sig = JSON.stringify([list, mx, desc.length, hg, ss, alt, lk]);
+  var sig = JSON.stringify([list, mx, desc.length, hg, ss, alt, lk, nv]);
   var light = !e.desc && !(e.g && e.g.length), noImg = !e.q && !saveMode();
   if (e.relSig !== sig) {
     if (list.length) e.rel = list;
@@ -2186,6 +2132,7 @@ function refreshRel() {
     if (hg.length) e.g = mergeGenres(hg, e.g || []);
     if (ss) e.ss = ss;
     if (alt.length) e.alt = alt;
+    if (nv) e.nv = nv;
     e.lk = lk; e.lkt = Date.now(); delete e.lkp;
     if (mx != null && mx > (e.ch || 0) && mxU && (!jc || !e.chUrl || e.chUrl.indexOf(self + '/') === 0)) { e.ch = mx; e.chUrl = mxU; }
     if (!e.type) e.type = jsonType(document);
@@ -2221,7 +2168,8 @@ function queueSelf(self) {
 // Ohne Abruf: was die Karte selbst zeigt. Für Serien, die der gemeinsame Pool schon vollständig kennt (mhub_known),
 // und im Datensparmodus (außer hervorgehobene). Bild und Beschreibung kommen dann aus dem Pool
 function lightEntry(c) {
-  var e = { title: c.title, rating: c.rating, ch: c.ch, chUrl: c.chUrl, img: '', site: hostOf(c.url) || location.hostname, t: Date.now(), feat: c.feat ? Date.now() : 0, g: [], desc: '', type: c.type || '', rel: [] };
+  var e = { title: c.title, rating: c.rating, ch: c.ch, chUrl: c.chUrl, img: '', site: hostOf(c.url) || location.hostname, t: Date.now(), feat: c.feat ? Date.now() : 0, g: [], desc: '', type: c.type || '', rel: c.cd && c.ch != null ? [[c.ch, c.cd]] : [] };
+  if (c.nv) e.nv = c.nv;
   if (c.lk) { e.lk = c.lk; e.lkp = 1; e.lkt = Date.now(); }
   return e;
 }
@@ -2237,6 +2185,9 @@ function discNote(t) { if (!isHub && !topMode && typeof flash === 'function' && 
 function discStore(url, e) {
   var all = get(DISC), old = all[url];
   if (old && old.feat && !e.feat) e.feat = old.feat;
+  // Kapiteldatum von der Karte (Update-Seite) behalten, wenn die Serienseite keins zeigt; Roman-Link ebenso
+  if (old && (!e.rel || !e.rel.length) && old.rel && old.rel.length) e.rel = old.rel;
+  if (old && old.nv && !e.nv) e.nv = old.nv;
   e.ack = false; all[url] = e; put(DISC, keep(all, DISC_KEEP));
   // Im Hub selbst kommt die Änderung nicht über den Speicher-Listener: gesammelt melden
   if (isHub && typeof send === 'function') { clearTimeout(dqSendT); dqSendT = setTimeout(send, 1500); }
@@ -2268,31 +2219,47 @@ function dqAdd(cards, front) {
   if (!add.length) return;
   dqPut(front ? add.concat(q) : q.concat(add));
 }
-function discover() {
-  if (isChapter()) return;
-  siteProgress();
-  var cards = scrapeCards(), all = get(DISC), changed = false, todo = [], save = saveMode();
+/* Karten übernehmen (offene Übersicht oder im Hintergrund gelesene Update-Seite). Neue Serien sofort als schneller Eintrag,
+   Details und Bild holt die Warteschlange. Ergebnis: wie viele Karten etwas Neues brachten (neue Serie, neues Kapitel) –
+   daran erkennt das Blättern der Update-Seiten, dass es aufgeholt hat. seen: schon in dieser Sitzung gemeldet. */
+function takeCards(cards, seen) {
+  var all = get(DISC), changed = false, todo = [], save = saveMode(), news = 0;
   cards.forEach(function (c) {
     var e = all[c.url];
     if (e) {
       var nr = c.rating && c.rating !== e.rating, nc = c.ch != null && c.ch > (e.ch || 0);
       if (nr) e.rating = c.rating;
-      if (nc) { e.ch = c.ch; e.chUrl = c.chUrl; }
+      if (nc) { e.ch = c.ch; e.chUrl = c.chUrl; news++; if (c.cd) e.rel = mergeCardRel(e.rel, c.ch, c.cd); }
+      if (c.nv && e.nv !== c.nv) { e.nv = c.nv; nr = true; }
       // Hervorgehoben: höchstens alle 12 Stunden neu melden
       var nf = c.feat && Date.now() - (e.feat || 0) > 12 * 3600e3;
       if (nf) e.feat = Date.now();
-      if (nr || nc || nf) { e.ack = false; changed = true; }
+      if (nr || nc || nf) { e.ack = false; e.t = Date.now(); changed = true; }
       return;
     }
-    if (discSeen[c.url]) return;
-    discSeen[c.url] = 1;
+    if (seen[c.url]) return;
+    seen[c.url] = 1; news++;
     // Sofort melden, was die Karte zeigt (Titel, Wertung, Kapitel): so geht beim schnellen Weiterblättern nichts verloren.
     // Details und Bild holt die Warteschlange danach (außer der Pool kennt die Serie schon, oder Datensparmodus)
     all[c.url] = lightEntry(c); changed = true;
     if (!isKnown(c.url) && !(save && !c.feat)) todo.push(c);
   });
   if (changed) put(DISC, keep(all, DISC_KEEP));
-  if (todo.length) dqAdd(todo.map(function (c) { return { url: c.url, title: c.title, rating: c.rating, ch: c.ch, chUrl: c.chUrl, type: c.type, feat: c.feat, imgSrc: c.imgSrc, imgRaw: c.imgRaw }; }), false);
+  if (todo.length) dqAdd(todo.map(function (c) { return { url: c.url, title: c.title, rating: c.rating, ch: c.ch, chUrl: c.chUrl, type: c.type, feat: c.feat, imgSrc: c.imgSrc, imgRaw: c.imgRaw, nv: c.nv || '' }; }), false);
+  return news;
+}
+// Datum des neuesten Kapitels von der Karte zu den Kapiteldaten (höchstens 20)
+function mergeCardRel(rel, n, t) {
+  var r = (Array.isArray(rel) ? rel : []).filter(function (x) { return x[0] !== n; });
+  r.push([n, t]); r.sort(function (a, b) { return a[0] - b[0]; });
+  return r.slice(-20);
+}
+function discover() {
+  if (isChapter()) return;
+  siteProgress();
+  var cards = scrapeCards();
+  takeCards(cards, discSeen);
+  learnUpdates(cards);
   if (dqGet().length) runDisc();
 }
 
@@ -2942,6 +2909,8 @@ if (typeof GM_registerMenuCommand === 'function') {
 if (GM_addValueChangeListener) GM_addValueChangeListener('mhub_prefs', function () { if (reader) applyWidth(); });
 setInterval(function () { route(); if (isChapter()) onScroll(); else { seriesCard(); refreshRel(); } }, 1200);
 route();
+// Neue Kapitel und Serien still im Hintergrund prüfen, auch beim Lesen (14-pruefen)
+setTimeout(bgTick, 20000); setInterval(bgTick, 60000);
 if (!isChapter()) { flash(L('📖 Manhwa Hub aktiv', '📖 Manhwa Hub active')); setTimeout(learnOffer, 4000); }
 /* ---------- Seite einlernen ----------
    Auf einer Scan-Seite tippst du an, wo Titel, Kapitel-Liste, Beschreibung und das Bezahlt-Symbol stehen; in einem Kapitel
@@ -3292,6 +3261,265 @@ function learnOffer() {
     L('Tippe einmal auf Titel und ein Kapitel, dann liest das Skript hier Kapitel, Daten und Beschreibung genauer. Dauert etwa 20 Sekunden.', 'Tap the title and one chapter once, and the script reads chapters, dates and description here more precisely. Takes about 20 seconds.'),
     [[L('Einlernen', 'Teach'), function () { clearTimeout(t); box.close(); learnStart(); }, true],
      [L('Später', 'Later'), function () { later(7 * 864e5); }], [L('Nie', 'Never'), function () { later(9e15); }]]);
+}
+/* ---------- Kapitel prüfen, Serie suchen, Hintergrund (ab 3.55 eigene Datei) ----------
+   Bis 3.54 lagen die Prüf-Funktionen im Hub-Teil (01) und liefen nur, solange der Hub offen war. Jetzt sind es Funktionen
+   auf oberster Ebene: der Hub-Teil benutzt sie wie vorher (Kapitelsuche, Quellensuche), und beim Lesen auf Scan-Seiten
+   prüft das Skript damit still im Hintergrund (bgTick). Nur Funktionen hier: der Hub-Teil endet früh, Variablen dieser
+   Datei gäbe es dort nicht (gemeinsame stehen in 00-grundlagen). */
+function escRe(s) { return s.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'); }
+function chkPattern(tpl) {
+  var path = tpl.replace(/^https?:\/\/[^\/]+/, ''), origin = tpl.slice(0, tpl.length - path.length);
+  var parts = path.split('{n}');
+  var rx = escRe(parts[0]).replace(/-([a-z0-9]{8})\//, function (m, g) { return /\d/.test(g) ? '-[a-z0-9]{8}/' : m; });
+  return { re: new RegExp(rx + '(\\d+(?:[.-]\\d+)?)(?!\\d)', 'gi'), origin: origin, after: parts[1] || '' };
+}
+function chkPage(tpl) {
+  var m = tpl.match(/^(https?:\/\/[^\/]+\/(?:series|manga|manhwa|manhua|comics?|title|webtoon|novels?)\/[^\/]+)\//i);
+  return m ? m[1] : null;
+}
+function fetchText(url, cb) {
+  GM_xmlhttpRequest({ method: 'GET', url: url, timeout: 15000, headers: HTML_HDR,
+    // fin: Adresse nach Weiterleitungen (umgezogene Seite), st: Status
+    onload: function (r) { cb(r.status >= 200 && r.status < 300 ? String(r.responseText || '') : null, r.finalUrl || url, r.status); },
+    onerror: function () { cb(null, url, 0); }, ontimeout: function () { cb(null, url, 0); } });
+}
+function chkScan(text, pt) {
+  var best = null, m;
+  text = text.replace(/\\\//g, '/');
+  pt.re.lastIndex = 0;
+  while ((m = pt.re.exec(text))) {
+    var n = parseFloat(m[1].replace('-', '.'));
+    if (!isNaN(n) && n < 100000 && (!best || n > best.n)) best = { n: n, url: pt.origin + m[0] + pt.after };
+  }
+  return best;
+}
+// Bezahlte Kapitel auf einer abgerufenen Serienseite (nur wenn der Text überhaupt danach aussieht: spart das Zerlegen)
+function lockOfPage(t, page) {
+  if (!/premium|locked|lock|coin|paid|accessible|early_?access/i.test(t)) return {};
+  var doc = null; try { doc = bindProfile(new DOMParser().parseFromString(t, 'text/html'), page); } catch (e) { return {}; }
+  return lockedChapters(doc, page);
+}
+/* Umgezogene Seite (Asura: asuracomic.net/series/… → asurascans.com/comics/…, alte Adressen landen auf der Startseite):
+   Serie auf der neuen Seite über deren Suche wiederfinden (findOn, Name aus der alten Adresse). Das Ergebnis trägt die
+   neue Kapitel-Adresse; daraus macht der Hub die neue Vorlage der Quelle, danach geht die Prüfung wieder direkt. */
+function relocate(j, to, cb) {
+  var sp = chkPage(j.tpl), name = sp ? decodeURIComponent(sp.split('/').pop()).replace(/-[a-z0-9]{6,10}$/i, function (m) { return /\d/.test(m) ? '' : m; }).replace(/[-_]+/g, ' ').trim() : '';
+  var o = ''; try { o = new URL(to).origin; } catch (e) {}
+  if (!name || !o || siteOff(o)) return cb(null);
+  findOn([name], { origin: o, host: hostOfU(o) }, function (r) {
+    var last = r && r.ch.length ? r.ch[r.ch.length - 1] : null;
+    cb(last ? { n: last[0], url: last[1], lk: r.lk || null } : null);
+  });
+}
+function checkOne(j, cb) {
+  var sp = chkPage(j.tpl), pt = chkPattern(j.tpl), urls = [sp, j.latest].filter(Boolean), i = 0, moved = '';
+  (function step() {
+    if (i >= urls.length) return moved ? relocate(j, moved, cb) : cb(null);
+    var u = urls[i++];
+    fetchText(u, function (t, fin, st) {
+      var b = t ? chkScan(t, pt) : null;
+      if (b) { if (u === sp) b.lk = lockOfPage(t, sp); return cb(b); }
+      // Weitergeleitet auf eine andere Seite, oder die Serienseite gibt es hier nicht mehr (404)
+      if (!moved && fin && hostOfU(fin) && hostOfU(fin) !== hostOfU(u)) moved = fin;
+      else if (!moved && u === sp && st === 404) moved = u;
+      step();
+    });
+  })();
+}
+// Serie auf anderen Scan-Seiten suchen (MHUB-FIND): Suchseite abrufen, Treffer mit dem passendsten Titel wählen,
+// dessen Kapitel-Links an den Hub schicken. Nur eigene Hilfen: die Variablen der Scan-Seiten-Teile gibt es hier nicht.
+function keyT(t) { return String(t || '').toLowerCase().replace(/&[a-z]+;/g, ' ').replace(/[^a-z0-9]+/g, ''); }
+function wordsT(t) { return String(t || '').toLowerCase().split(/[^a-z0-9]+/).filter(function (w) { return w.length > 1; }); }
+function titleScore(a, b) {
+  var ka = keyT(a), kb = keyT(b); if (!ka || !kb) return 0;
+  if (ka === kb) return 1;
+  if (Math.min(ka.length, kb.length) >= 8 && (ka.indexOf(kb) > -1 || kb.indexOf(ka) > -1)) return 0.9;
+  var wa = wordsT(a), wb = wordsT(b), hit = wa.filter(function (w) { return wb.indexOf(w) > -1; }).length;
+  return hit / Math.max(wa.length, wb.length, 1);
+}
+function hostOfU(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return ''; } }
+function absU(h, base) { try { var u = new URL(h, base); return u.origin + u.pathname; } catch (e) { return ''; } }
+// Links auf Serienseiten derselben Seite, mit allen Namen, die dabei stehen (Linktext, title, Bild-alt)
+function seriesHits(doc, base, host) {
+  var out = {};
+  [].forEach.call(doc.querySelectorAll('a[href]'), function (a) {
+    var u = absU(a.getAttribute('href'), base); if (!u || hostOfU(u) !== host) return;
+    var p = new URL(u).pathname; if (!SERP.test(p) || CHN.test(p)) return;
+    u = u.replace(/\/$/, '');
+    var img = a.querySelector('img'), names = [a.getAttribute('title'), (a.textContent || '').replace(/\s+/g, ' ').trim(), img && img.getAttribute('alt')];
+    out[u] = (out[u] || []).concat(names.filter(function (x) { return x && x.length < 200; }));
+  });
+  return out;
+}
+// Kapitel-Links einer Serienseite: Links (und Adressen im Seitentext) mit Kapitelnummer, die zur Serie gehören
+function chaptersOf(html, page) {
+  var doc = bindProfile(new DOMParser().parseFromString(html, 'text/html'), page), host = hostOfU(page), base = slugBase(page), found = {}, nov = docNovel(doc);
+  seriesChapters(doc, page).forEach(function (c) { if (c.n < 100000 && !found[c.n]) found[c.n] = c.u; });
+  // Seiten, die die Liste erst im Browser zeichnen: Kapitel-Adressen im Seitentext (Next.js-Daten)
+  var t = html.replace(/\\+\//g, '/'), re = /(?:https?:\/\/[^"'\s<>\\]+)?\/[^"'\s<>\\]*(?:chapter|chap|ch|episode|ep)[-_\/ .]?\d+(?:[-_.]\d+)?\/?/gi, m;
+  while ((m = re.exec(t))) {
+    var u = absU(m[0], page), n = u && hostOfU(u) === host && slugIn(u, base) && sameKind(u, page, nov) ? chOf(u) : null;
+    if (n != null && n < 100000 && !found[n]) found[n] = u;
+  }
+  return Object.keys(found).map(function (n) { return [+n, found[n]]; }).sort(function (a, b) { return a[0] - b[0]; });
+}
+function findOn(titles, site, cb) {
+  // Suchadresse laut Profil zuerst, dann die üblichen
+  var q = encodeURIComponent(titles[0]), p = profileFor(site.origin), tpl = p && pick(p, 'search'), i = 0;
+  var urls = (tpl ? [site.origin + tpl.split('{q}').join(q)] : []).concat([site.origin + '/?s=' + q, site.origin + '/series?name=' + q, site.origin + '/search?q=' + q])
+    .filter(function (u, k, a) { return a.indexOf(u) === k; });
+  (function step() {
+    if (i >= urls.length) return cb(null);
+    var su = urls[i++];
+    fetchText(su, function (html) {
+      if (!html) return step();
+      var hits = seriesHits(bindProfile(new DOMParser().parseFromString(html, 'text/html'), su), su, site.host), best = null;
+      Object.keys(hits).forEach(function (u) {
+        var sc = 0, slugName = u.split('/').pop().replace(/-[a-z0-9]{8}$/, '').replace(/[-_]+/g, ' ');
+        hits[u].concat([slugName]).forEach(function (nm) { titles.forEach(function (t) { sc = Math.max(sc, titleScore(nm, t)); }); });
+        if (sc >= 0.6 && (!best || sc > best.sc)) best = { u: u, sc: sc, name: hits[u][0] || slugName };
+      });
+      if (!best) return step();
+      fetchText(best.u, function (page) {
+        var ch = page ? chaptersOf(page, best.u) : [];
+        cb(ch.length ? { page: best.u, title: best.name, ch: ch.slice(-3000), lk: lockOfPage(page, best.u) } : null);
+      });
+    });
+  })();
+}
+
+/* ---------- Im Hintergrund: neue Kapitel und neue Serien (ab 3.55) ----------
+   Läuft auf Scan-Seiten (auch beim Lesen) und im offenen Hub, in genau einem Tab (Sperre mit Herzschlag in mhub_bg),
+   höchstens alle 20 Minuten (Datensparmodus: 60). Ein Durchgang:
+   1. Update-Seiten jeder Scan-Seite lesen (gelernte Seite, Profil „latest“, sonst die Startseite) und weiterblättern, bis
+      eine Seite nichts Neues mehr bringt. Neue Serien landen wie beim Stöbern in Entdecken, neue Kapitel bei den Funden
+      (der Hub trägt sie bei Serien der Bibliothek ein); Serien des Hubs, die dort auftauchen, gelten als geprüft.
+   2. Die übrigen fälligen Serien einzeln prüfen (Liste vom Hub, MHUB-JOBS, mit Abstand iv je nach Rhythmus der Serie).
+   Gefundene Kapitel liegen in mhub_found, bis der Hub sie bestätigt (MHUB-ACK „f:<id>:<n>“). */
+function bgEvery() { return (saveMode() ? 60 : 20) * 6e4; }
+function bgJobs() { return gmList(JOBS); }
+function bgLock() {
+  var st = get(BG), now = Date.now();
+  if (st.who && st.who !== BG_ID && now - (st.run || 0) < 45000) return false;
+  st.run = now; st.who = BG_ID; put(BG, st);
+  return true;
+}
+function bgBeat() { var st = get(BG); if (st.who === BG_ID) { st.run = Date.now(); put(BG, st); return true; } return false; }
+function bgTick(force) {
+  if (bgBusy || document.hidden || (typeof checking !== 'undefined' && checking)) return;
+  var st = get(BG);
+  if (!force && Date.now() - (st.last || 0) < bgEvery()) return;
+  if (!bgLock()) return;
+  bgBusy = true;
+  bgPass(function (n) {
+    bgBusy = false;
+    var s2 = get(BG); if (s2.who === BG_ID) { s2.who = ''; s2.run = 0; s2.last = Date.now(); put(BG, s2); }
+    if (n.ch) discNote('🔔 ' + n.ch + L(' neue Kapitel', ' new chapters') + (n.t ? ': ' + n.t : ''));
+    if (dqGet().length) runDisc();
+  });
+}
+function bgOrigins() {
+  var seen = {}, out = [];
+  var add = function (u) { var o = ''; try { o = new URL(u).origin; } catch (e) { return; } if (!seen[o] && /^https:/.test(o) && siteActive(o + '/')) { seen[o] = 1; out.push(o); } };
+  if (!isHub && !topMode) add(location.href);
+  Object.keys(get(UPD)).forEach(add);
+  bgJobs().forEach(function (j) { if (j && j.tpl) add(j.tpl); });
+  return out.slice(0, 12);
+}
+function bgPass(done) {
+  var res = { ch: 0, t: '' }, seen = {}, origins = bgOrigins(), oi = 0;
+  var jobs = bgJobs().filter(function (j) { return j && typeof j.id === 'string' && typeof j.tpl === 'string'; });
+  var byPage = {}; jobs.forEach(function (j) { var sp = chkPage(j.tpl); if (sp) (byPage[canonUrl(sp)] = byPage[canonUrl(sp)] || []).push(j); });
+  var found = function (j, b) { if (bgFound(j, b)) { res.ch += Math.max(1, Math.floor(b.n - (j.max || 0))); if (!res.t) res.t = j.t || ''; } };
+  (function nextSite() {
+    if (oi >= origins.length || !bgBeat()) return checkDue();
+    crawlSite(origins[oi++], seen, function (cards) {
+      // Serien des Hubs auf der Update-Seite: Kapitelstand von dort, gilt als geprüft
+      var ck = get(CKAT), now = Date.now();
+      cards.forEach(function (c) {
+        (byPage[c.url] || []).forEach(function (j) {
+          if (c.ch == null || !c.chUrl || !chkScan(c.chUrl, chkPattern(j.tpl))) return;
+          found(j, { n: c.ch, url: c.chUrl }); ck[j.id] = now;
+        });
+      });
+      put(CKAT, ck);
+      setTimeout(nextSite, 800);
+    });
+  })();
+  function checkDue() {
+    var ck = get(CKAT), now = Date.now(), max = saveMode() ? 12 : 40;
+    var due = jobs.filter(function (j) { return now - (ck[j.id] || 0) > (+j.iv || 6 * 3600e3); })
+      .sort(function (a, b) { return (+a.iv || 0) - (+b.iv || 0) || (ck[a.id] || 0) - (ck[b.id] || 0); }).slice(0, max), i = 0;
+    (function next() {
+      if (i >= due.length || document.hidden || !bgBeat()) return done(res);
+      var j = due[i++];
+      checkOne(j, function (b) {
+        var c2 = get(CKAT); c2[j.id] = Date.now(); put(CKAT, ckTrim(c2));
+        if (b) found(j, b);
+        setTimeout(next, 1200);
+      });
+    })();
+  }
+}
+function ckTrim(o) { var ks = Object.keys(o); if (ks.length <= 1500) return o; ks.sort(function (a, b) { return o[b] - o[a]; }); var r = {}; ks.slice(0, 1200).forEach(function (k) { r[k] = o[k]; }); return r; }
+// Neues Kapitel merken, bis der Hub es bestätigt
+function bgFound(j, b) {
+  if (!b || !(b.n > (+j.max || 0) + 1e-6)) return false;
+  var f = get(FOUND), o = f[j.id];
+  if (o && o.n >= b.n) return false;
+  f[j.id] = { n: b.n, url: b.url || '', lk: b.lk || null, t: Date.now() };
+  put(FOUND, f);
+  return true;
+}
+// Update-Seite einer Scan-Seite lesen und weiterblättern, bis nichts Neues mehr kommt. cb(alle Karten)
+function crawlSite(o, seen, cb) {
+  var up = get(UPD)[o], p = profileFor(o + '/'), lp = p && pick(p, 'latest'), st = get(BG), first = !(st.crawl && st.crawl[o]);
+  var url = up && up.u ? up.u : lp ? o + lp : o + '/', max = saveMode() ? 1 : first ? 8 : 5, page = 0, all = [], visited = {};
+  (function step() {
+    if (!url || visited[url] || page >= max || !bgBeat()) return fin();
+    visited[url] = 1; page++;
+    fetchText(url, function (t, fin2) {
+      if (!t) return fin();
+      var doc = null; try { doc = bindProfile(new DOMParser().parseFromString(t, 'text/html'), fin2 || url); } catch (e) {}
+      if (!doc) return fin();
+      var cards = scrapeCards(doc, fin2 || url), news = takeCards(cards, seen);
+      all = all.concat(cards);
+      // Nichts Neues auf dieser Seite: aufgeholt (Seiten sind nach Aktualisierung sortiert)
+      if (!news && page > 1) return fin();
+      url = nextPage(doc, fin2 || url);
+      setTimeout(step, 1500);
+    });
+  })();
+  function fin() { var s2 = get(BG); s2.crawl = s2.crawl || {}; s2.crawl[o] = Date.now(); put(BG, s2); cb(all); }
+}
+// Adresse ohne Seitenzahl („?page=3“, „/page/3/“)
+function pageless(u) {
+  try { var x = new URL(u); x.searchParams.delete('page'); x.hash = ''; x.pathname = x.pathname.replace(/\/page\/\d+\/?$/, '/'); return x.href.replace(/\?$/, ''); } catch (e) { return ''; }
+}
+function pageNum(u) { var m = String(u).match(/[?&]page=(\d+)/) || String(u).match(/\/page\/(\d+)\/?(?:[?#]|$)/); return m ? +m[1] : 1; }
+// Nächste Seite einer Übersicht: rel=next, ein Link mit der nächsten Seitenzahl, sonst „Next“/„›“
+function nextPage(doc, url) {
+  var full = function (h) { try { var x = new URL(h, url); x.hash = ''; return x.origin === new URL(url).origin && x.href !== url ? x.href : ''; } catch (e) { return ''; } };
+  var l = doc.querySelector('link[rel="next"][href],a[rel="next"][href]'), u = l ? full(l.getAttribute('href')) : '';
+  if (u) return u;
+  var n = pageNum(url) + 1, base = pageless(url), as = doc.querySelectorAll('a[href]'), byText = '';
+  for (var i = 0; i < as.length; i++) {
+    var h = full(as[i].getAttribute('href')); if (!h) continue;
+    if (pageNum(h) === n && pageless(h) === base) return h;
+    if (!byText && /^(?:next(?: page)?|older|weiter|nächste(?: seite)?|›|»|>|→)$/i.test((as[i].textContent || '').trim()) && pageNum(h) > n - 1) byText = h;
+  }
+  return byText;
+}
+/* Update-Seite lernen: eine Übersicht (keine Serienseite) mit vielen Karten, die ein frisches Kapitel samt Datum zeigen
+   („Chapter 34 · 5 days ago“), ist die Liste der neuesten Kapitel dieser Seite. Die mit den meisten solchen Karten gilt. */
+function learnUpdates(cards) {
+  if (SERIES.test(location.pathname)) return;
+  var now = Date.now(), n = cards.filter(function (c) { return c.ch != null && c.cd && now - c.cd < 30 * 864e5; }).length;
+  if (n < 8) return;
+  var all = get(UPD), o = location.origin, u = pageless(location.href), old = all[o];
+  if (old && old.u !== u && old.n > n) return;
+  all[o] = { u: u, n: n, t: now }; put(UPD, all);
 }
 
 })({ GM_getValue: GM_getValue, GM_setValue: GM_setValue, GM_setClipboard: GM_setClipboard,
