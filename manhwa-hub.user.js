@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.56.0
+// @version      3.57.0
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -23,7 +23,7 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
     GM_addValueChangeListener = GM.GM_addValueChangeListener;
-var VERSION = '3.56.0';
+var VERSION = '3.57.0';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -313,8 +313,10 @@ function token(forClipboard) {
   var lp = forClipboard ? [] : gmList(P_MINE), ph = forClipboard ? null : get(P_HEALTH);
   // Im Hintergrund gefundene Kapitel (ab 3.55), nur an den Hub
   var fd = forClipboard ? {} : get(FOUND), f = Object.keys(fd).map(function (k) { return { id: k, max: fd[k].n, url: fd[k].url, lk: fd[k].lk || null }; });
-  if (!p.length && !c.length && !d.length && !a.length && !r.length && !lp.length && !f.length) return '';
-  return 'MHUB2:' + btoa(unescape(encodeURIComponent(JSON.stringify({ p: p, c: c, d: d, a: a, r: r, n: n, ph: ph, lp: lp, f: f }))));
+  // Kapitel, die der Hub offline speichern soll (Knopf ⬇ auf der Scan-Seite, ab 3.57)
+  var o = forClipboard ? [] : Object.keys(get('mhub_off')).slice(0, 60);
+  if (!p.length && !c.length && !d.length && !a.length && !r.length && !lp.length && !f.length && !o.length) return '';
+  return 'MHUB2:' + btoa(unescape(encodeURIComponent(JSON.stringify({ p: p, c: c, d: d, a: a, r: r, n: n, ph: ph, lp: lp, f: f, o: o }))));
 }
 
 /* ---------- Seiten-Profile ----------
@@ -576,6 +578,8 @@ if (isHub || topMode) {
       try {
         var urls = JSON.parse(d.slice(9)), cv = get(COV), dv = get(DISC), ad = get(ADD), fd = get(FOUND), ch = false, ch2 = false, ch3 = false, ch4 = false;
         urls.forEach(function (u) {
+          // Offline-Wunsch angekommen: „o:<adresse>“
+          if (u.indexOf('o:') === 0) { var oq = get('mhub_off'); if (oq[u.slice(2)]) { delete oq[u.slice(2)]; put('mhub_off', oq); } return; }
           // Gefundenes Kapitel übernommen: „f:<id>:<n>“
           var fm = /^f:(.+):([\d.]+)$/.exec(u);
           if (fm) { if (fd[fm[1]] && fd[fm[1]].n <= +fm[2]) { delete fd[fm[1]]; ch4 = true; } return; }
@@ -605,6 +609,7 @@ if (isHub || topMode) {
     GM_addValueChangeListener(COV, function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener(DISC, function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener(ADD, function (n, o, v, remote) { if (remote) send(); });
+    GM_addValueChangeListener('mhub_off', function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener('mhub_rate', function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener(FOUND, function (n, o, v, remote) { if (remote) send(); });
   }
@@ -975,7 +980,7 @@ function prepareReader(cb) {
 var DESK = !!(window.matchMedia && matchMedia('(pointer: fine)').matches);
 function prefs() {
   var p = {}; try { p = JSON.parse(GM_getValue('mhub_prefs', '{}')) || {}; } catch (e) {}
-  return { auto: p.auto || 'key', speed: p.speed || 2, wheel: +p.wheel || 1, click: p.click !== false, swipe: p.swipe !== false, preload: p.preload !== false, width: +p.width || 820, endless: p.endless !== false, save: p.save === true };
+  return { auto: p.auto || 'key', speed: p.speed || 2, wheel: +p.wheel || 1, click: p.click !== false, swipe: p.swipe !== false, preload: p.preload !== false, width: +p.width || 820, endless: p.endless !== false, save: p.save === true, off: !!p.off };
 }
 // Bildbreite im Modus „Nur Bilder“ (Regler im Hub). 1600 heißt: volle Breite
 function applyWidth() {
@@ -1374,8 +1379,11 @@ function guessRatio() {
 function holdSpace(im, ratio) {
   if (im.complete && im.naturalWidth) { im.setAttribute('data-ok', '1'); return; }
   im.style.aspectRatio = 'auto ' + ratio;
+  if (im._hs) return;
+  im._hs = true;
   var ok = function () { im.setAttribute('data-ok', '1'); im.style.aspectRatio = ''; };
-  im.addEventListener('load', ok); im.addEventListener('error', ok);
+  // Fehlgeschlagen: der Platz bleibt frei, solange noch automatisch neu geladen wird (07b), sonst spränge die Stelle hin und her
+  im.addEventListener('load', ok); im.addEventListener('error', function () { if ((im._rl || 0) >= RL_TRIES) ok(); });
 }
 function appendNext(url, n, p) {
   var b = document.createElement('div'); b.id = 'mhub-next'; b._url = url; b._p = p;
@@ -1441,6 +1449,13 @@ function trimPrev() {
    Holt die nächsten STOCK_N Kapitel samt allen Bildern. Die Bilder bleiben im Speicher dieses Tabs (p.held) und
    kommen beim Wischen oder Endlos-Lesen ohne Netz. Die Kapitel sind vor dem Aufräumen des Kapitel-Speichers geschützt (p.keep). */
 var STOCK_N = 5, stocking = false;
+/* Ab 3.57: Darfst du im Hub lesen (prefs.off), bekommt der Hub die Adressen der Kapitel (mhub_off → token „o“) und speichert
+   sie samt Bildern dauerhaft auf dem Gerät. Der Vorrat hier im Tab ist nur für sofort. */
+function stockToHub(urls) {
+  if (!prefs().off || !urls.length) return false;
+  var q = get('mhub_off'); urls.forEach(function (u) { q[u] = Date.now(); }); put('mhub_off', q);
+  return true;
+}
 function loadImgs(list, cb) {
   var i = 0, ok = 0, active = 0, held = [];
   var pump = function () {
@@ -1457,8 +1472,8 @@ function loadImgs(list, cb) {
 function stockUp() {
   if (stocking || !reader) return;
   stocking = true;
-  var n = 0, pics = 0, t = chapterTargets(), url = t && t.next;
-  var done = function () { stocking = false; flash(n ? '⬇ ' + n + L(' Kapitel bereit (', ' chapters ready (') + pics + L(' Bilder)', ' images)') : L('Kein weiteres Kapitel gefunden', 'No further chapter found')); };
+  var n = 0, pics = 0, t = chapterTargets(), url = t && t.next, urls = [];
+  var done = function () { stocking = false; flash(n ? '⬇ ' + n + L(' Kapitel bereit (', ' chapters ready (') + pics + L(' Bilder)', ' images)') : L('Kein weiteres Kapitel gefunden', 'No further chapter found')); if (stockToHub(urls)) setTimeout(function () { flash(L('Dein Hub speichert sie auch offline', 'Your hub also saves them offline')); }, 2600); };
   (function step() {
     if (!url || n >= STOCK_N) return done();
     flash('⬇ ' + L('Lade Kapitel ', 'Loading chapter ') + (n + 1) + '/' + STOCK_N + ' …');
@@ -1466,7 +1481,7 @@ function stockUp() {
       if (!p) return done();
       p.keep = true;
       loadImgs(p.imgs, function (ok, held) {
-        p.held = held; pics += ok; n++;
+        p.held = held; pics += ok; n++; urls.push(p.url);
         var nt = chapterTargets(p.doc, new URL(p.url).pathname);
         url = nt && nt.next; step();
       });
@@ -1619,6 +1634,30 @@ pill.addEventListener('click', function () {
    zu verlassen: Stelle, Leser und schon geladene Bilder bleiben. Fehlt nichts (oder half das nicht), wird die Seite
    neu geladen und danach genau dieselbe Stelle gezeigt – aber erst, wenn sie erreichbar ist, sonst wäre ohne Netz alles weg. */
 var RELOAD_KEY = 'mhub_reload', rlBusy = false, rlFailed = false;
+/* Von selbst (ab 3.57): Schlägt ein Bild fehl, holt das Skript es mit wachsendem Abstand (RL_WAIT) still neu, höchstens
+   RL_TRIES-mal; kommt das Netz zurück oder kehrst du in den Tab zurück, sofort und von vorn. Nie, während du scrollst. */
+var RL_TRIES = 5, RL_WAIT = [3, 8, 20, 45, 90], rlQuiet = false, arT = 0, arN = 0;
+function autoSoon(ms) { clearTimeout(arT); arT = setTimeout(autoReload, ms); }
+function autoReload(hang) {
+  if (!isChapter() || document.hidden || navigator.onLine === false) return;   // „online“ und Zurückkehren stoßen es wieder an
+  if (rlBusy || restoring || preparing || sliding || switching || touchOn || Date.now() - lastScrollAt < 700) return autoSoon(900);
+  // Hängende Bilder nur nach einem Netzwechsel neu anstoßen: sonst bräche ein langsamer Download ab
+  var list = missingImgs().filter(function (o) { return (o.im.complete || hang === true) && (o.im._rl || 0) < RL_TRIES; });
+  if (!list.length) { arN = 0; return; }
+  list.forEach(function (o) { o.im._rl = (o.im._rl || 0) + 1; });
+  arN++;
+  reloadImgs(list, true);
+}
+function autoFresh() {
+  [].forEach.call(document.images, function (im) { im._rl = 0; });
+  arN = 0; clearTimeout(arT); arT = setTimeout(function () { autoReload(true); }, 800);
+}
+window.addEventListener('error', function (e) {
+  var im = e.target; if (!im || im.tagName !== 'IMG' || rlBusy || !isChapter()) return;
+  if ([reader, nextBox, prevBox].some(function (b) { return b && b.contains(im); }) || (!reader && im.clientWidth >= 100)) autoSoon(RL_WAIT[Math.min(arN, RL_WAIT.length - 1)] * 1000);
+}, true);
+window.addEventListener('online', autoFresh);
+document.addEventListener('visibilitychange', function () { if (!document.hidden && isChapter() && missingImgs().some(function (o) { return o.im.complete; })) autoFresh(); });
 function missingImgs() {
   var vh = window.innerHeight, out = [], roots = reader ? [prevBox, reader, nextBox] : [findBox()];
   roots.forEach(function (r) {
@@ -1647,17 +1686,20 @@ function holdView(on) {
     requestAnimationFrame(fix);
   };
 }
-function reloadImgs(list) {
+function reloadImgs(list, quiet) {
   var left = 0, bad = 0, active = true, ratio = guessRatio(), over = false;
   var fin = function () {
     if (over) return; over = true; clearTimeout(tm); rlBusy = false;
-    var miss = bad + left; rlFailed = miss > 0;
+    var miss = bad + left; rlQuiet = false;
     setTimeout(function () { active = false; }, 400);
+    // Still: beim nächsten Mal später wieder versuchen, ohne Meldung
+    if (quiet) { if (miss) autoSoon(RL_WAIT[Math.min(arN, RL_WAIT.length - 1)] * 1000); else arN = 0; return; }
+    rlFailed = miss > 0;
     flash(miss ? miss + (miss === 1 ? L(' Bild fehlt noch', ' image still missing') : L(' Bilder fehlen noch', ' images still missing')) : L('✓ Bilder geladen', '✓ Images loaded'));
   };
   var tm = setTimeout(fin, 30000), hold = holdView(function () { return active; });
-  rlBusy = true;
-  flash(L('Lade ', 'Loading ') + list.length + (list.length === 1 ? L(' Bild neu …', ' image again …') : L(' Bilder neu …', ' images again …')));
+  rlBusy = true; rlQuiet = !!quiet;
+  if (!quiet) flash(L('Lade ', 'Loading ') + list.length + (list.length === 1 ? L(' Bild neu …', ' image again …') : L(' Bilder neu …', ' images again …')));
   list.forEach(function (o) {
     var im = o.im, src = im.getAttribute('src'), open = true;
     var one = function (ok) { return function () { if (!open) return; open = false; if (!o.near) return; left--; if (!ok) bad++; if (!left) fin(); }; };
@@ -1684,6 +1726,7 @@ function reloadPage() {
   }, function () { if (over) return; over = true; clearTimeout(tm); off(); });
 }
 function reloadHere() {
+  if (rlBusy && rlQuiet) return flash(L('Fehlende Bilder laden schon …', 'Missing images are already loading …'));
   if (rlBusy || restoring || preparing || sliding || switching || !isChapter()) return;
   asStop(true);
   var list = missingImgs();
