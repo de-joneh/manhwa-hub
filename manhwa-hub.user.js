@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.57.0
+// @version      3.58.0
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -23,7 +23,7 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
     GM_addValueChangeListener = GM.GM_addValueChangeListener;
-var VERSION = '3.57.0';
+var VERSION = '3.58.0';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -2194,17 +2194,24 @@ function badgeType(root) {
 // Datum aus dem Text eines Kapitel-Links lesen. Versteht absolute Angaben ("October 3rd 2025", "Oct 3, 2025",
 // "3. Oktober 2025", "03.10.2025", "2025-10-03", "Oct 3"), relative ("5 days ago", "vor 2 Stunden", "yesterday")
 // und <time datetime>. Ergebnis ist der Tag (12 Uhr), damit sich der Wert innerhalb eines Tages nicht ändert.
+// „vor 2 Wochen“ heißt 14 bis 20 Tage: die mögliche Abweichung in Tagen steht als Millisekunden dahinter (12:00:00.006)
 function unitMs(u) { for (var i = 0; i < UNIT.length; i++) if (UNIT[i][0].test(u)) return UNIT[i][1]; return 0; }
+function roundOf(u) { var x = unitMs(u); return x >= 31536e6 ? 364 : x >= 2592e6 ? 30 : x >= 6048e5 ? 6 : 0; }
+// Neu gelesene Liste: ein gerundetes Datum ersetzt kein genaueres, das dazu passt
+function relKeep(old, list) {
+  var was = {}; (Array.isArray(old) ? old : []).forEach(function (x) { was[x[0]] = x[1]; });
+  return list.map(function (x) { var o = was[x[0]], f = x[1] % 1000; return f && o && o <= x[1] && x[1] - o <= f * 864e5 + 36e5 ? [x[0], o] : x; });
+}
 function dayOf(t) { var d = new Date(t); d.setHours(12, 0, 0, 0); return d.getTime(); }
 function parseDate(txt) {
   txt = String(txt || '').replace(/\s+/g, ' ').trim();
-  var low = txt.toLowerCase(), now = Date.now(), t = NaN, m, mi;
+  var low = txt.toLowerCase(), now = Date.now(), t = NaN, m, mi, f = 0;
   var num = function (x) { return /^\d+$/.test(x) ? +x : 1; };
-  if ((m = low.match(/(\d+|an?|one)\s*([a-z]+)\s+ago\b/)) && unitMs(m[2])) t = now - num(m[1]) * unitMs(m[2]);
-  else if ((m = low.match(/\bvor\s+(\d+|eine[rmn]?)\s+([a-zä]+)/)) && unitMs(m[2])) t = now - num(m[1]) * unitMs(m[2]);
+  if ((m = low.match(/(\d+|an?|one)\s*([a-z]+)\s+ago\b/)) && unitMs(m[2])) { t = now - num(m[1]) * unitMs(m[2]); f = roundOf(m[2]); }
+  else if ((m = low.match(/\bvor\s+(\d+|eine[rmn]?)\s+([a-zä]+)/)) && unitMs(m[2])) { t = now - num(m[1]) * unitMs(m[2]); f = roundOf(m[2]); }
   else if (/\b(today|just now|heute|gerade eben)\b/.test(low)) t = now;
   else if (/\b(yesterday|gestern)\b/.test(low)) t = now - 864e5;
-  else if ((m = low.match(/\b(?:last|letzte[nrs]?)\s+([a-z]+)\b/)) && unitMs(m[1])) t = now - unitMs(m[1]);
+  else if ((m = low.match(/\b(?:last|letzte[nrs]?)\s+([a-z]+)\b/)) && unitMs(m[1])) { t = now - unitMs(m[1]); f = roundOf(m[1]); }
   else if ((m = txt.match(/(\d{1,2})\.(\d{1,2})\.(\d{4})/))) t = new Date(+m[3], +m[2] - 1, +m[1]).getTime();
   else if ((m = txt.match(/(\d{4})-(\d{2})-(\d{2})/))) t = new Date(+m[1], +m[2] - 1, +m[3]).getTime();
   else if ((m = low.match(/([a-zä]{3,9})\.? (\d{1,2})(?:st|nd|rd|th)?,? (\d{4})/)) && (mi = MON[m[1].slice(0, 3)]) != null) t = new Date(+m[3], mi, +m[2]).getTime();
@@ -2214,7 +2221,7 @@ function parseDate(txt) {
     var y = new Date().getFullYear(); t = new Date(y, mi, +m[2]).getTime(); if (t > now + 864e5) t = new Date(y - 1, mi, +m[2]).getTime();
   }
   if (isNaN(t) || t > now + 864e5 || t < now - 4 * 365 * 864e5) return 0;
-  return dayOf(t);
+  return dayOf(t) + f;
 }
 function timeAttr(el) {
   var tm = el.getAttribute && el.getAttribute('datetime') ? el : (el.querySelector && el.querySelector('time[datetime]'));
@@ -2263,7 +2270,7 @@ function refreshRel() {
   var sig = JSON.stringify([list, mx, desc.length, hg, ss, alt, lk, nv]);
   var light = !e.desc && !(e.g && e.g.length), noImg = !e.q && !saveMode();
   if (e.relSig !== sig) {
-    if (list.length) e.rel = list;
+    if (list.length) e.rel = relKeep(e.rel, list);
     if (desc && desc.length >= (e.desc || '').length) e.desc = desc;
     if (hg.length) e.g = mergeGenres(hg, e.g || []);
     if (ss) e.ss = ss;
@@ -2323,6 +2330,7 @@ function discStore(url, e) {
   if (old && old.feat && !e.feat) e.feat = old.feat;
   // Kapiteldatum von der Karte (Update-Seite) behalten, wenn die Serienseite keins zeigt; Roman-Link ebenso
   if (old && (!e.rel || !e.rel.length) && old.rel && old.rel.length) e.rel = old.rel;
+  else if (old && e.rel) e.rel = relKeep(old.rel, e.rel);
   if (old && old.nv && !e.nv) e.nv = old.nv;
   e.ack = false; all[url] = e; put(DISC, keep(all, DISC_KEEP));
   // Im Hub selbst kommt die Änderung nicht über den Speicher-Listener: gesammelt melden
