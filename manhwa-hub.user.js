@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.55.0
+// @version      3.56.0
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -23,7 +23,7 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
     GM_addValueChangeListener = GM.GM_addValueChangeListener;
-var VERSION = '3.55.0';
+var VERSION = '3.56.0';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -714,12 +714,20 @@ stockBtn.setAttribute('role', 'button'); stockBtn.setAttribute('aria-label', L('
 stockBtn.textContent = '⬇';
 stockBtn.style.cssText = 'display:none;background:#17121f;color:#fff;padding:9px 12px;border-radius:999px;box-shadow:0 3px 12px rgba(0,0,0,.45);cursor:pointer;border:1px solid #3a3350;font-size:13px';
 stockBtn.addEventListener('click', function () { stockUp(); });
-dock.appendChild(pill); dock.appendChild(stockBtn); dock.appendChild(cleanBtn); dock.appendChild(homeBtn);
+// Fehlende Bilder neu laden, ohne die Stelle zu verlieren (07b-neu-laden): in beiden Ansichten
+var reloadBtn = document.createElement('div');
+reloadBtn.setAttribute('role', 'button'); reloadBtn.setAttribute('aria-label', L('Bilder neu laden', 'Reload images'));
+reloadBtn.id = 'mhub-reload';
+reloadBtn.style.cssText = 'display:none;background:#17121f;color:#fff;padding:9px 11px;border-radius:999px;box-shadow:0 3px 12px rgba(0,0,0,.45);cursor:pointer;border:1px solid #3a3350';
+reloadBtn.innerHTML = '<svg style="display:block" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>';
+reloadBtn.addEventListener('click', function () { reloadHere(); });
+dock.appendChild(pill); dock.appendChild(reloadBtn); dock.appendChild(stockBtn); dock.appendChild(cleanBtn); dock.appendChild(homeBtn);
 // In Kapiteln ist die Leiste versteckt. Ein Tipp blendet sie ein und aus, ein Doppeltipp wechselt zwischen Original und „Nur Bilder“.
 var dockT = 0;
 function showDock(ms, force) {
   if (!force && Date.now() < quietUntil) return;
   stockBtn.style.display = reader && isChapter() ? 'block' : 'none';
+  reloadBtn.style.display = isChapter() ? 'block' : 'none';
   dock.style.opacity = '1'; dock.style.pointerEvents = 'auto';
   clearTimeout(dockT);
   if (isChapter()) dockT = setTimeout(hideDock, ms || 3000);
@@ -1570,10 +1578,11 @@ function update() {
 }
 // Beim Öffnen an die letzte Stelle springen. Bilder laden nach, deshalb wird kurz nachjustiert,
 // bis die Position stabil ist oder du selbst scrollst.
+// o.force: auch ganz oben/unten (nach dem Neuladen), o.y: Pixel-Stelle, falls es keine Bilder gibt (Textkapitel).
 // o.quiet: ohne Meldung, o.fast: schneller nachjustieren, o.done: wenn die Stelle steht
 function restore(target, anc, o) {
   o = o || {};
-  if (!(target > 2 && target < 95)) { if (o.done) o.done(); return; }
+  if (!(target > 2 && target < 95) && !o.force) { if (o.done) o.done(); return; }
   restoring = true; touched = false;
   var t0 = Date.now(), lastY = -1;
   if (!o.quiet) flash(L('↩ Springe zu ', '↩ Jumping to ') + target + ' %');
@@ -1586,7 +1595,8 @@ function restore(target, anc, o) {
     if (img) {
       var ir = img.getBoundingClientRect();
       y = Math.max(0, ir.top + window.scrollY + anc.f * ir.height - vh * REF);
-    } else y = Math.max(0, b.top + target / 100 * b.height - vh);
+    } else if (o.y != null && !anc) y = Math.min(o.y, document.documentElement.scrollHeight - vh);
+    else y = Math.max(0, b.top + target / 100 * b.height - vh);
     if (Math.abs(y - window.scrollY) > 8) window.scrollTo(0, y);
     else if (Math.abs(y - lastY) < 3) done();
     lastY = y;
@@ -1604,6 +1614,89 @@ pill.addEventListener('click', function () {
   if (savedT > 2 && savedT < 95 && Math.abs(cur - savedT) > 1) restore(savedT, savedA);
   else flash(savedT > 2 && savedT < 95 ? L('Du bist schon an deiner Stelle', 'You are already at your spot') : L('Noch keine gespeicherte Stelle', 'No saved spot yet'));
 });
+/* ---------- Bilder neu laden (Knopf ↻ in der Leiste) ----------
+   Bei schlechtem Netz fehlen einzelne Bilder. Der Knopf holt nur die fehlenden (und in der Nähe hängende) neu, ohne die Seite
+   zu verlassen: Stelle, Leser und schon geladene Bilder bleiben. Fehlt nichts (oder half das nicht), wird die Seite
+   neu geladen und danach genau dieselbe Stelle gezeigt – aber erst, wenn sie erreichbar ist, sonst wäre ohne Netz alles weg. */
+var RELOAD_KEY = 'mhub_reload', rlBusy = false, rlFailed = false;
+function missingImgs() {
+  var vh = window.innerHeight, out = [], roots = reader ? [prevBox, reader, nextBox] : [findBox()];
+  roots.forEach(function (r) {
+    if (r) [].forEach.call(r.querySelectorAll('img[src]'), function (im) {
+      if (/^data:|\.svg(\?|$)/i.test(im.getAttribute('src')) || (im.complete && im.naturalWidth)) return;
+      var b = im.getBoundingClientRect(), near = b.bottom > -vh && b.top < vh * 2;
+      // Noch unterwegs: nur in der Nähe neu anstoßen (weiter weg lädt der Browser erst beim Hinscrollen)
+      if (im.complete || near) out.push({ im: im, near: near || im.loading !== 'lazy' });
+    });
+  });
+  return out;
+}
+// Oberstes geladenes Bild im Blick festhalten, während andere ihre Höhe bekommen, bis du selbst scrollst
+function holdView(on) {
+  var vh = window.innerHeight, ims = [].filter.call(document.images, function (im) { var b = im.getBoundingClientRect(); return b.width >= 250 && b.bottom > 0 && b.top < vh && !dock.contains(im); });
+  var ref = ims.filter(function (im) { return im.complete && im.naturalWidth; })[0] || ims[0], stop = false;
+  if (!ref) return;
+  var t0 = ref.getBoundingClientRect().top, evs = ['touchstart', 'wheel', 'keydown', 'mousedown'];
+  var end = function () { stop = true; evs.forEach(function (ev) { window.removeEventListener(ev, end, true); }); };
+  evs.forEach(function (ev) { window.addEventListener(ev, end, { passive: true, capture: true }); });
+  return function fix() {
+    if (stop) return;
+    if (!ref.isConnected || !on()) return end();
+    var d = ref.getBoundingClientRect().top - t0;
+    if (Math.abs(d) >= 1) window.scrollTo({ top: window.scrollY + d, left: 0, behavior: 'instant' });
+    requestAnimationFrame(fix);
+  };
+}
+function reloadImgs(list) {
+  var left = 0, bad = 0, active = true, ratio = guessRatio(), over = false;
+  var fin = function () {
+    if (over) return; over = true; clearTimeout(tm); rlBusy = false;
+    var miss = bad + left; rlFailed = miss > 0;
+    setTimeout(function () { active = false; }, 400);
+    flash(miss ? miss + (miss === 1 ? L(' Bild fehlt noch', ' image still missing') : L(' Bilder fehlen noch', ' images still missing')) : L('✓ Bilder geladen', '✓ Images loaded'));
+  };
+  var tm = setTimeout(fin, 30000), hold = holdView(function () { return active; });
+  rlBusy = true;
+  flash(L('Lade ', 'Loading ') + list.length + (list.length === 1 ? L(' Bild neu …', ' image again …') : L(' Bilder neu …', ' images again …')));
+  list.forEach(function (o) {
+    var im = o.im, src = im.getAttribute('src'), open = true;
+    var one = function (ok) { return function () { if (!open) return; open = false; if (!o.near) return; left--; if (!ok) bad++; if (!left) fin(); }; };
+    if (o.near) left++;
+    if (reader) { im.removeAttribute('data-ok'); holdSpace(im, im.getAttribute('width') && im.getAttribute('height') ? im.getAttribute('width') + ' / ' + im.getAttribute('height') : ratio); }
+    im.addEventListener('load', one(true), { once: true }); im.addEventListener('error', one(false), { once: true });
+    im.removeAttribute('src'); im.setAttribute('src', src);
+  });
+  if (hold) hold();
+  if (!left) fin();
+}
+// Ganze Seite neu laden und danach dieselbe Stelle zeigen (openChapter liest den Merker)
+function reloadPage() {
+  var off = function () { rlBusy = false; flash(L('Kein Netz – Seite bleibt offen', 'No connection – page kept open')); };
+  if (navigator.onLine === false) return off();
+  rlBusy = true; flash(L('Lade Seite neu …', 'Reloading page …'));
+  var over = false, tm = setTimeout(function () { if (!over) { over = true; off(); } }, 12000);
+  fetch(location.href, { credentials: 'include', headers: HTML_HDR, cache: 'reload' }).then(function () {
+    if (over) return; over = true; clearTimeout(tm);
+    var m = measure(); if (m >= 0) { cur = m; curA = anchor() || curA; dirty = true; }
+    save(true);
+    GM_setValue(RELOAD_KEY, JSON.stringify({ p: path, pct: cur, a: curA, y: Math.round(window.scrollY), t: Date.now() }));
+    location.reload();
+  }, function () { if (over) return; over = true; clearTimeout(tm); off(); });
+}
+function reloadHere() {
+  if (rlBusy || restoring || preparing || sliding || switching || !isChapter()) return;
+  asStop(true);
+  var list = missingImgs();
+  if (list.length && !rlFailed) return reloadImgs(list);
+  rlFailed = false; reloadPage();
+}
+// Nach dem Neuladen: gemerkte Stelle dieses Kapitels (einmal, höchstens 60 s alt)
+function reloadSpot() {
+  var r = null; try { r = JSON.parse(GM_getValue(RELOAD_KEY, 'null')); } catch (e) {}
+  if (!r) return null;
+  GM_setValue(RELOAD_KEY, 'null');
+  return r.p === path && Date.now() - r.t < 60000 ? r : null;
+}
 /* ---------- Cover der Serienseite merken ----------
    Bis 600×800, damit es auch auf Handys mit hoher Pixeldichte scharf ist (nie größer als das Original).
    Stark verkleinert wird in Halbschritten, sonst wirkt das Bild krisselig. Das Ergebnis bleibt unter 170 000
@@ -2859,6 +2952,8 @@ function openChapter() {
     target = +hm[1];
     try { history.replaceState(history.state, '', location.pathname + location.search); } catch (err) {}
   }
+  // Über den Knopf ↻ neu geladen: genau dieselbe Stelle, auch ganz oben oder unten
+  var rl = reloadSpot(); if (rl) { target = rl.pct; anc = rl.a; }
   cur = target;
   pill.style.display = 'block'; pill.textContent = '📖 ' + cur + ' %';
   cleanBtn.style.display = 'block'; cleanLabel();
@@ -2873,7 +2968,8 @@ function openChapter() {
   var myPath = path;
   prepareReader(function () {
     if (path !== myPath) return;
-    if (target > 2 && target < 95) restore(target, anc); else onScroll();
+    if (rl) restore(target, anc, { force: true, quiet: true, fast: true, y: rl.y });
+    else if (target > 2 && target < 95) restore(target, anc); else onScroll();
     slideIn(); setTimeout(prefetchNeighbors, 300);
     asLevel = prefs().speed;
     if (DESK && prefs().auto === 'start') autoStartWhenReady(myPath);
@@ -2882,7 +2978,7 @@ function openChapter() {
 // Andere Seiten (Serienseite, Übersichten): Leiste zeigen, Karte mit Stand, Serien entdecken
 function openPage() {
   askNew();
-  pill.style.display = 'none'; cleanBtn.style.display = 'none';
+  pill.style.display = 'none'; cleanBtn.style.display = 'none'; reloadBtn.style.display = 'none';
   cardKey = ''; setTimeout(seriesCard, 800);
   clearTimeout(dockT); dock.style.opacity = '1'; dock.style.pointerEvents = 'auto';
   canonMigrate();
