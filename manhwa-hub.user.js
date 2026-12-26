@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.58.0
+// @version      3.59.0
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -23,7 +23,7 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
     GM_addValueChangeListener = GM.GM_addValueChangeListener;
-var VERSION = '3.58.0';
+var VERSION = '3.59.0';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -36,7 +36,7 @@ var COVER_W = 600, COVER_H = 800, COVER_Q = 3;
 var HTML_HDR = { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
 var LOG = 'mhub_log', COV = 'mhub_cov', DISC = 'mhub_disc', LIB = 'mhub_lib', ADD = 'mhub_add';
 // Hintergrund-Prüfung (14-pruefen): Aufträge vom Hub, zuletzt geprüft, gefundene Kapitel, gelernte Update-Seiten, Sperre
-var JOBS = 'mhub_jobs', CKAT = 'mhub_ckat', FOUND = 'mhub_found', UPD = 'mhub_upd', BG = 'mhub_bg';
+var JOBS = 'mhub_jobs', CKAT = 'mhub_ckat', FOUND = 'mhub_found', UPD = 'mhub_upd', BG = 'mhub_bg', OFFI = 'mhub_offi';
 var BG_ID = Math.random().toString(36).slice(2), bgBusy = false;
 // Kapitelnummer und Serienseite in abgerufenen Seiten (Quellensuche)
 var CHN = /(?:chapter|chap|ch|episode|ep)[-_\/ .]?(\d+(?:[-_.]\d+)?)/i;
@@ -518,34 +518,62 @@ if (isHub || topMode) {
   };
   /* Lesen im Hub (ab 3.50): Kapitelseite holen und die Bildadressen schicken (MHUB-READ → MHUB-READOK). Nur Seiten der
      bekannten Scan-Seiten. Bilder, die der Hub nicht direkt laden darf, holt das Skript mit der Kapitelseite als Referer
-     (MHUB-IMGDATA → MHUB-IMGDATAOK als data-URL), aber nur Bilder, die vorher eine Kapitelseite geliefert hat. */
+     (MHUB-IMGDATA → MHUB-IMGDATAOK als data-URL), aber nur Bilder, die vorher eine Kapitelseite geliefert hat.
+     Ab 3.59: Liefert die Adresse keine Bilder, erst die Liste vom Knopf ⬇ der Scan-Seite (OFFI), dann der richtige Link
+     von der Serienseite (o.page, o.n). st = Status fürs Anzeigen des Grundes (-1 Seite nicht aktiv, 0 nicht erreichbar,
+     415 kein Bild), real = tatsächlich benutzte Adresse. */
   var readImgs = {}, readN = 0;
   var siteOk = function (u) { return /^https?:\/\//.test(u) && siteActive(u); };
+  var readKeep = function (imgs, url) {
+    if (readN > 4000) { readImgs = {}; readN = 0; }
+    imgs.forEach(function (u) { if (!readImgs[u]) readN++; readImgs[u] = url; });
+  };
+  var readPage = function (url, cb) {
+    fetchText(url, function (t, fu, st) {
+      if (!t) return cb([], '', st || 0);
+      var doc = null; try { doc = new DOMParser().parseFromString(t, 'text/html'); } catch (e) {}
+      var imgs = chapterImgList(t, doc, url); readKeep(imgs, url);
+      cb(imgs, doc ? doc.title : '', st);
+    }, 30000);
+  };
   var readChapter = function (o) {
     if (!o || typeof o.url !== 'string') return;
-    var fin = function (imgs, title) { post('MHUB-READOK:' + JSON.stringify({ id: o.id, url: o.url, imgs: imgs, title: title || '' })); };
-    if (!siteOk(o.url)) return fin([]);
-    fetchText(o.url, function (t) {
-      if (!t) return fin([]);
-      var doc = null; try { doc = new DOMParser().parseFromString(t, 'text/html'); } catch (e) {}
-      var imgs = chapterImgList(t, doc, o.url);
-      if (readN > 4000) { readImgs = {}; readN = 0; }
-      imgs.forEach(function (u) { if (!readImgs[u]) readN++; readImgs[u] = o.url; });
-      fin(imgs, doc ? doc.title : '');
+    var fin = function (imgs, title, st, real) { post('MHUB-READOK:' + JSON.stringify({ id: o.id, url: o.url, imgs: imgs, title: title || '', st: st, real: real || '' })); };
+    if (!siteOk(o.url)) return fin([], '', -1);
+    readPage(o.url, function (imgs, title, st) {
+      if (imgs.length > 1) return fin(imgs, title, st);
+      var kept = get(OFFI)[o.url];
+      if (kept && Array.isArray(kept.i) && kept.i.length > 1) { readKeep(kept.i, o.url); return fin(kept.i, title, 200); }
+      if (typeof o.page !== 'string' || !(o.n >= 0) || !siteOk(o.page) || hostOf(o.page) !== hostOf(o.url)) return fin([], title, st);
+      fetchText(o.page, function (t) {
+        var doc = null; try { doc = t ? bindProfile(new DOMParser().parseFromString(t, 'text/html'), o.page) : null; } catch (e) {}
+        var hit = doc ? seriesChapters(doc, o.page).filter(function (k) { return Math.abs(k.n - o.n) < 0.001 && k.u !== o.url; })[0] : null;
+        if (!hit) return fin([], title, st);
+        readPage(hit.u, function (im2, t2, st2) { fin(im2, t2, st2, im2.length > 1 ? hit.u : ''); });
+      }, 30000);
     });
   };
+  // Manche Bildserver lassen nur die Startseite als Herkunft zu, andere gar keine: der Reihe nach versuchen
   var imgData = function (o) {
-    var ref = o && readImgs[o.url];
-    var fin = function (data) { post('MHUB-IMGDATAOK:' + JSON.stringify({ id: o.id, i: o.i, data: data || '' })); };
-    if (!ref) return fin('');
-    GM_xmlhttpRequest({ method: 'GET', url: o.url, responseType: 'blob', timeout: 30000, headers: { Referer: ref },
-      onload: function (r) {
-        var b = r.response;
-        if (r.status !== 200 || !b || !b.size || b.size > 15e6) return fin('');
-        if (!/^image\//.test(b.type || '')) { var ext = (o.url.split(/[?#]/)[0].match(/\.(webp|png|gif|avif)$/i) || [0, 'jpeg'])[1].toLowerCase(); b = new Blob([b], { type: 'image/' + ext }); }
-        var fr = new FileReader(); fr.onload = function () { fin(String(fr.result || '')); }; fr.onerror = function () { fin(''); }; fr.readAsDataURL(b);
-      },
-      onerror: function () { fin(''); }, ontimeout: function () { fin(''); } });
+    var ref = o && readImgs[o.url], k = 0;
+    var fin = function (data, st) { post('MHUB-IMGDATAOK:' + JSON.stringify({ id: o.id, i: o.i, data: data || '', st: st })); };
+    if (!ref) return fin('', -1);
+    var refs = [ref, ref.split('/').slice(0, 3).join('/') + '/', ''];
+    (function go() {
+      var rf = refs[k++];
+      GM_xmlhttpRequest({ method: 'GET', url: o.url, responseType: 'blob', timeout: 30000, headers: rf ? { Referer: rf } : {},
+        onload: function (r) {
+          var b = r.response, ty = (b && b.type) || '', page = /^(text\/|application\/(json|xhtml))/.test(ty);
+          if (b && b.size > 15e6) return fin('', 413);
+          if (r.status !== 200 || !b || !b.size || page) {
+            if (r.status === 404 || r.status === 410 || k >= refs.length) return fin('', r.status === 200 ? 415 : r.status);
+            return go();
+          }
+          if (!/^image\//.test(ty)) { var ext = (o.url.split(/[?#]/)[0].match(/\.(webp|png|gif|avif)$/i) || [0, 'jpeg'])[1].toLowerCase(); b = new Blob([b], { type: 'image/' + ext }); }
+          var fr = new FileReader(); fr.onload = function () { fin(String(fr.result || ''), 200); }; fr.onerror = function () { fin('', 0); }; fr.readAsDataURL(b);
+        },
+        onerror: function () { fin('', 0); }, ontimeout: function () { fin('', 0); } });
+    })();
   };
   window.addEventListener('message', function (e) {
     if (typeof e.data !== 'string' || e.data.indexOf('MHUB') !== 0) return;
@@ -1450,10 +1478,17 @@ function trimPrev() {
    kommen beim Wischen oder Endlos-Lesen ohne Netz. Die Kapitel sind vor dem Aufräumen des Kapitel-Speichers geschützt (p.keep). */
 var STOCK_N = 5, stocking = false;
 /* Ab 3.57: Darfst du im Hub lesen (prefs.off), bekommt der Hub die Adressen der Kapitel (mhub_off → token „o“) und speichert
-   sie samt Bildern dauerhaft auf dem Gerät. Der Vorrat hier im Tab ist nur für sofort. */
-function stockToHub(urls) {
-  if (!prefs().off || !urls.length) return false;
-  var q = get('mhub_off'); urls.forEach(function (u) { q[u] = Date.now(); }); put('mhub_off', q);
+   sie samt Bildern dauerhaft auf dem Gerät. Der Vorrat hier im Tab ist nur für sofort.
+   Ab 3.59 gehen die Bildadressen mit (OFFI, höchstens 30 Kapitel, 3 Tage): von hier aus klappt es auch, wenn die Seite den
+   Abruf aus dem Hub blockt. Das offene Kapitel ist dabei, solange es nicht fertig gelesen ist. */
+function stockToHub(list) {
+  if (!prefs().off) return false;
+  var here = pre[location.origin + path], q = get('mhub_off'), im = get(OFFI), now = Date.now();
+  if (here && here.state === 'ok' && cur < 95) list = [here].concat(list);
+  if (!list.length) return false;
+  list.forEach(function (p) { q[p.url] = now; if (p.imgs && p.imgs.length > 1) im[p.url] = { t: now, i: p.imgs.map(function (u) { return imgAbs(u, p.url); }).filter(Boolean).slice(0, 400) }; });
+  Object.keys(im).sort(function (a, b) { return im[b].t - im[a].t; }).forEach(function (k, i) { if (i >= 30 || now - im[k].t > 2592e5) delete im[k]; });
+  put(OFFI, im); put('mhub_off', q);
   return true;
 }
 function loadImgs(list, cb) {
@@ -1471,7 +1506,7 @@ function loadImgs(list, cb) {
 }
 function stockUp() {
   if (stocking || !reader) return;
-  stocking = true;
+  stocking = true; rememberCurrent();
   var n = 0, pics = 0, t = chapterTargets(), url = t && t.next, urls = [];
   var done = function () { stocking = false; flash(n ? '⬇ ' + n + L(' Kapitel bereit (', ' chapters ready (') + pics + L(' Bilder)', ' images)') : L('Kein weiteres Kapitel gefunden', 'No further chapter found')); if (stockToHub(urls)) setTimeout(function () { flash(L('Dein Hub speichert sie auch offline', 'Your hub also saves them offline')); }, 2600); };
   (function step() {
@@ -1481,7 +1516,7 @@ function stockUp() {
       if (!p) return done();
       p.keep = true;
       loadImgs(p.imgs, function (ok, held) {
-        p.held = held; pics += ok; n++; urls.push(p.url);
+        p.held = held; pics += ok; n++; urls.push(p);
         var nt = chapterTargets(p.doc, new URL(p.url).pathname);
         url = nt && nt.next; step();
       });
@@ -3425,8 +3460,8 @@ function chkPage(tpl) {
   var m = tpl.match(/^(https?:\/\/[^\/]+\/(?:series|manga|manhwa|manhua|comics?|title|webtoon|novels?)\/[^\/]+)\//i);
   return m ? m[1] : null;
 }
-function fetchText(url, cb) {
-  GM_xmlhttpRequest({ method: 'GET', url: url, timeout: 15000, headers: HTML_HDR,
+function fetchText(url, cb, ms) {
+  GM_xmlhttpRequest({ method: 'GET', url: url, timeout: ms || 15000, headers: HTML_HDR,
     // fin: Adresse nach Weiterleitungen (umgezogene Seite), st: Status
     onload: function (r) { cb(r.status >= 200 && r.status < 300 ? String(r.responseText || '') : null, r.finalUrl || url, r.status); },
     onerror: function () { cb(null, url, 0); }, ontimeout: function () { cb(null, url, 0); } });
