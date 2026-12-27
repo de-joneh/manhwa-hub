@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.59.0
+// @version      3.60.0
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -13,6 +13,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @grant        GM_addValueChangeListener
+// @grant        GM_openInTab
 // @grant        unsafeWindow
 // @connect      *
 // @run-at       document-idle
@@ -22,8 +23,8 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 'use strict';
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
-    GM_addValueChangeListener = GM.GM_addValueChangeListener;
-var VERSION = '3.59.0';
+    GM_addValueChangeListener = GM.GM_addValueChangeListener, GM_openInTab = GM.GM_openInTab;
+var VERSION = '3.60.0';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -36,7 +37,7 @@ var COVER_W = 600, COVER_H = 800, COVER_Q = 3;
 var HTML_HDR = { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
 var LOG = 'mhub_log', COV = 'mhub_cov', DISC = 'mhub_disc', LIB = 'mhub_lib', ADD = 'mhub_add';
 // Hintergrund-Prüfung (14-pruefen): Aufträge vom Hub, zuletzt geprüft, gefundene Kapitel, gelernte Update-Seiten, Sperre
-var JOBS = 'mhub_jobs', CKAT = 'mhub_ckat', FOUND = 'mhub_found', UPD = 'mhub_upd', BG = 'mhub_bg', OFFI = 'mhub_offi';
+var JOBS = 'mhub_jobs', CKAT = 'mhub_ckat', FOUND = 'mhub_found', UPD = 'mhub_upd', BG = 'mhub_bg', OFFI = 'mhub_offi', GRABQ = 'mhub_grab', GRABR = 'mhub_grabr';
 var BG_ID = Math.random().toString(36).slice(2), bgBusy = false;
 // Kapitelnummer und Serienseite in abgerufenen Seiten (Quellensuche)
 var CHN = /(?:chapter|chap|ch|episode|ep)[-_\/ .]?(\d+(?:[-_.]\d+)?)/i;
@@ -99,15 +100,20 @@ function chapterImgList(html, doc, base, generic) {
   var og = doc && doc.querySelector('meta[property="og:image"]'), ogStem = og && og.content ? imgStem(og.content) : '';
   var cm = String(base || '').toLowerCase().match(CHNUM), cn = cm ? cm[1].replace(/[-_]/g, '.') : '';
   var seen = {}, groups = {}, order = [];
+  // wide: zweiter Durchgang, wenn so nichts gefunden wurde. Dann zählt die ganze Adresse (Bilder, die sich nur in ?p=1
+  // unterscheiden), dazu Adressen ohne Dateiendung und ohne Server aus den Seitendaten („url“: „https://…/abc“)
+  var wide = false;
   var add = function (raw) {
     var u = abs(raw); if (!u) return;
     var path = u.replace(/^https?:\/\//, '').split(/[?#]/)[0], file = path.split('/').pop();
-    if (seen[path]) return; seen[path] = 1;
+    var sk = wide ? u.split('#')[0] : path;
+    if (seen[sk]) return; seen[sk] = 1;
     if (/logo|avatar|favicon|icon|emoji|banner|discord/i.test(file) || (ogStem && imgStem(u) === ogStem)) return;
     var dir = path.slice(0, path.length - file.length), k = dir.replace(/\d+/g, '#');
     if (!groups[k]) { groups[k] = { u: [], w: /chapter|chap|episode|\/ch[-_]?\d/i.test(dir) || (cn && dir.indexOf('/' + cn + '/') >= 0) ? 1.5 : 1 }; order.push(k); }
     groups[k].u.push(u);
   };
+  var scan = function () {
   if (doc) [].forEach.call(doc.querySelectorAll('img'), function (im) {
     var w = +im.getAttribute('width'); if (w && w < 250) return;
     add(imgAttr(im));
@@ -116,9 +122,21 @@ function chapterImgList(html, doc, base, generic) {
     var t = String(html).replace(/\\+u002[fF]/g, '/').replace(/\\+\//g, '/').replace(/\\+u0026/g, '&').replace(/&quot;|&#34;|&#x22;/gi, '"').replace(/&#39;|&#x27;/gi, "'").replace(/&amp;/g, '&'), m;
     var re = /(?:https?:)?\/\/[^"'\s<>()\\]+?\.(?:webp|jpe?g|png|avif|gif)(?:\?[^"'\s<>\\]*)?/gi;
     while ((m = re.exec(t))) add(m[0].indexOf('//') === 0 ? 'https:' + m[0] : m[0]);
+    if (wide) {
+      var rw = /["'](?:url|src|image|image_?url|img|path|file|source)["']\s*:\s*(?:\[\s*0\s*,\s*)?["']((?:https?:\/)?\/[^"'\s<>\\]{6,})["']/gi;
+      // Ohne Bildendung nur von einem anderen Server: „url“ auf derselben Seite ist fast immer ein Kapitel- oder Serien-Link
+      while ((m = rw.exec(t))) if (/\.(?:webp|jpe?g|png|avif|gif)(?:[?#]|$)/i.test(m[1]) || (!/\.(?:js|css|json|html?|svg|woff2?|mp4|ico)(?:[?#]|$)/i.test(m[1]) && hostOf(abs(m[1])) !== hostOf(base))) add(m[1]);
+    }
   }
+  };
+  scan();
   var best = null;
   order.forEach(function (k) { var g = groups[k]; if (!best || g.u.length * g.w > best.u.length * best.w) best = g; });
+  if (!best || best.u.length < 2) {
+    wide = true; seen = {}; groups = {}; order = []; var first = best; best = null; scan();
+    order.forEach(function (k) { var g = groups[k]; if (!best || g.u.length * g.w > best.u.length * best.w) best = g; });
+    if (!best || best.u.length < 3) best = first;
+  }
   if (doc && !generic) profReport(doc, 'pages.img', false, !!best && best.u.length >= 2);
   return best ? best.u.slice(0, 400) : [];
 }
@@ -540,6 +558,8 @@ if (isHub || topMode) {
     if (!o || typeof o.url !== 'string') return;
     var fin = function (imgs, title, st, real) { post('MHUB-READOK:' + JSON.stringify({ id: o.id, url: o.url, imgs: imgs, title: title || '', st: st, real: real || '' })); };
     if (!siteOk(o.url)) return fin([], '', -1);
+    // Gerade erst im Tab abgelesen (01b): gleich nehmen
+    var g0 = get(OFFI)[o.url]; if (g0 && g0.g && Array.isArray(g0.i) && g0.i.length > 1 && Date.now() - g0.t < 36e5) { readKeep(g0.i, o.url); return fin(g0.i, '', 200); }
     readPage(o.url, function (imgs, title, st) {
       if (imgs.length > 1) return fin(imgs, title, st);
       var kept = get(OFFI)[o.url];
@@ -627,6 +647,7 @@ if (isHub || topMode) {
     else if (d.indexOf('MHUB-DESC:') === 0) { try { runDescs(JSON.parse(d.slice(10))); } catch (err) {} }
     else if (d.indexOf('MHUB-FIND:') === 0) { try { runFind(JSON.parse(d.slice(10))); } catch (err) {} }
     else if (d.indexOf('MHUB-READ:') === 0) { try { readChapter(JSON.parse(d.slice(10))); } catch (err) {} }
+    else if (d.indexOf('MHUB-GRAB:') === 0) { try { grabStart(JSON.parse(d.slice(10))); } catch (err) {} }
     else if (d.indexOf('MHUB-IMGDATA:') === 0) { try { imgData(JSON.parse(d.slice(13))); } catch (err) {} }
     else if (d.indexOf('MHUB-IMG:') === 0) {
       try { var o = JSON.parse(d.slice(9)); shrink(o.url, function (img) { post('MHUB-IMGOK:' + JSON.stringify({ id: o.id, img: img })); }, undefined, undefined, true); } catch (err) {}
@@ -637,6 +658,7 @@ if (isHub || topMode) {
     GM_addValueChangeListener(COV, function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener(DISC, function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener(ADD, function (n, o, v, remote) { if (remote) send(); });
+    GM_addValueChangeListener(GRABR, function (n, o, v, remote) { if (remote) grabResult(v); });
     GM_addValueChangeListener('mhub_off', function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener('mhub_rate', function (n, o, v, remote) { if (remote) send(); });
     GM_addValueChangeListener(FOUND, function (n, o, v, remote) { if (remote) send(); });
@@ -668,12 +690,127 @@ if (isHub || topMode) {
   return;
 }
 
+/* ---------- Kapitel über einen echten Tab holen (ab 3.60) ----------
+   Manche Seiten schicken die Bildadressen nicht mehr im Seitentext, erst der Browser baut sie ein (Asura, Dezember 2026).
+   Dann öffnet das Skript im Hub das Kapitel in EINEM Tab (GM_openInTab, im Hintergrund), liest dort ab, was die Seite zeigt,
+   und geht im selben Tab die übrigen vorgemerkten Kapitel durch. Die Listen landen in OFFI (g = 1), readChapter nimmt sie.
+   Ablauf: Hub → MHUB-GRAB {urls:[{u, n}], front} → GRABQ (Warteschlange) → Tab mit #mhub-grab → GRABR (Ergebnis) → MHUB-GRABOK
+   {u, n:<Bilder>, why, title, left}. why: none (keine Bilder), canvas (Seite zeichnet selbst), time (lädt nicht),
+   front (braucht einen sichtbaren Tab, darf aber gerade keinen öffnen), notab (Tampermonkey kann keine Tabs öffnen).
+   Es wird nur gelesen, was die Seite von sich aus zeigt; der Tab speichert keinen Lesestand. */
+function offiPut(add) {
+  var im = get(OFFI), now = Date.now(); Object.keys(add).forEach(function (k) { im[k] = add[k]; });
+  Object.keys(im).sort(function (a, b) { return im[b].t - im[a].t; }).forEach(function (k, i) { if (i >= 30 || now - im[k].t > 2592e5) delete im[k]; });
+  put(OFFI, im);
+}
+/* Im Hub: Tab öffnen und auf Ergebnisse warten. grabS = laufende Sitzung {q, front, tab, may, timer} */
+var grabS;
+function grabStart(o) {
+  var q = (Array.isArray(o.urls) ? o.urls : []).filter(function (x) { return x && typeof x.u === 'string' && siteActive(x.u) && /^https?:\/\//.test(x.u) && CH.test(x.u.toLowerCase()); })
+    .map(function (x) { return { u: x.u.replace(/#.*$/, ''), n: +x.n || 0 }; }).slice(0, 20);
+  if (!q.length) return;
+  if (typeof GM_openInTab !== 'function') return post('MHUB-GRABOK:' + JSON.stringify({ u: q[0].u, n: 0, why: 'notab', left: 0 }));
+  if (grabS) grabEnd();
+  grabS = { q: q, may: !!o.front, front: false };
+  grabTab();
+}
+function grabTab() {
+  put(GRABQ, { t: Date.now(), q: grabS.q });
+  try { grabS.tab = GM_openInTab(grabS.q[0].u + '#mhub-grab', { active: grabS.front, insert: true, setParent: true }); } catch (e) { grabS.tab = null; }
+  grabWait();
+}
+function grabWait() {
+  clearTimeout(grabS.timer);
+  grabS.timer = setTimeout(function () { grabMiss('time'); }, 35000);
+}
+function grabClose() { var t = grabS && grabS.tab; if (t) { grabS.tab = null; try { t.close(); } catch (e) {} } }
+function grabEnd() { if (!grabS) return; clearTimeout(grabS.timer); grabClose(); put(GRABQ, {}); grabS = null; }
+// Im Hintergrund ging es nicht: einmal sichtbar versuchen, aber nur, wenn gerade jemand im Hub getippt hat
+function grabMiss(why) {
+  var s = grabS; if (!s) return;
+  if (!s.front && s.may) { grabClose(); s.front = true; return grabTab(); }
+  var u = s.q[0].u; grabEnd();
+  post('MHUB-GRABOK:' + JSON.stringify({ u: u, n: 0, why: s.front ? why : 'front', left: 0 }));
+}
+function grabResult(v) {
+  var r = null; try { r = JSON.parse(v); } catch (e) {}
+  if (!r || !grabS || !grabS.q.length || r.u !== grabS.q[0].u) return;
+  if (r.live) return grabWait();
+  if (r.why === 'hidden') return grabMiss('none');
+  // Nach einem Fehlschlag hört der Tab auf
+  grabS.q.shift(); var left = r.why ? 0 : grabS.q.length;
+  if (left) grabWait(); else grabEnd();
+  post('MHUB-GRABOK:' + JSON.stringify({ u: r.u, n: r.n || 0, why: r.why || '', title: r.title || '', left: left }));
+}
+/* Auf der Scan-Seite: Ist das der Tab dafür? Nur mit Warteschlange aus dem Hub, eine Seite kann das nicht selbst auslösen */
+function grabHere() {
+  var on = false, j = get(GRABQ);
+  try { on = location.hash === '#mhub-grab' || sessionStorage.getItem('mhub_grab') === '1'; } catch (e) {}
+  if (!on) return false;
+  if (!Array.isArray(j.q) || !j.q.length || !(Date.now() - j.t < 12e4)) { try { sessionStorage.removeItem('mhub_grab'); } catch (e) {} return false; }
+  try { sessionStorage.setItem('mhub_grab', '1'); } catch (e) {}
+  grabPage(j);
+  return true;
+}
+function grabNote(t) {
+  var n = document.getElementById('mhub-grabnote');
+  if (!n) {
+    n = document.createElement('div'); n.id = 'mhub-grabnote';
+    n.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;background:#131416;color:#eeeeef;border-top:1px solid #7b41d8;font:600 15px system-ui,sans-serif;padding:16px 18px calc(16px + env(safe-area-inset-bottom, 0px))';
+    (document.body || document.documentElement).appendChild(n);
+  }
+  n.textContent = t;
+}
+function grabPage(j) {
+  var it = j.q[0], t0 = Date.now(), list = [], last = -1, still = 0, y = 0, end = false;
+  var tell = function (r) { r.t = Date.now(); r.u = it.u; put(GRABR, r); };
+  tell({ live: 1 });
+  grabNote(L('Manhwa Hub holt Kapitel ', 'Manhwa Hub is fetching chapter ') + it.n + L(' für offline. Dieser Tab schließt sich gleich.', ' for offline. This tab closes in a moment.'));
+  // Alte Adresse führt zur Serie statt zum Kapitel: dort den richtigen Link nehmen (einmal)
+  if (!CH.test(location.pathname.toLowerCase()) && !it.r) {
+    var hit = seriesChapters(document, location.href).filter(function (k) { return Math.abs(k.n - it.n) < 0.001; })[0];
+    if (hit) { it.r = 1; j.t = Date.now(); put(GRABQ, j); location.replace(hit.u + '#mhub-grab'); return; }
+  }
+  var take = function () {
+    var a = [], b = [];
+    try { if (findBox() && bigImgs.length >= 3) a = bigImgs.map(bestSrc); } catch (e) {}
+    try { b = chapterImgList(document.documentElement.outerHTML, document, location.href); } catch (e) {}
+    return (b.length >= a.length ? b : a).filter(function (u) { return /^https?:/.test(u); });
+  };
+  var done = function (why) {
+    clearInterval(iv);
+    // Hintergrund-Tabs bauen manches nicht auf: dann soll der Hub es sichtbar versuchen
+    if (why && document.hidden) return tell({ why: 'hidden' });
+    if (list.length) { var add = {}; add[it.u] = { t: Date.now(), g: 1, i: list.slice(0, 400) }; offiPut(add); }
+    j.q.shift(); j.t = Date.now(); if (why) j.q = []; put(GRABQ, j);
+    tell({ n: list.length, why: why || '', title: String(document.title || '').slice(0, 90) });
+    if (j.q.length) return void setTimeout(function () { location.replace(j.q[0].u + '#mhub-grab'); }, 400);
+    try { sessionStorage.removeItem('mhub_grab'); } catch (e) {}
+    grabNote(L('Fertig. Du kannst diesen Tab schließen.', 'Done. You can close this tab.'));
+    setTimeout(function () { try { window.close(); } catch (e) {} }, 600);
+  };
+  var iv = setInterval(function () {
+    var now = take();
+    // Neue Liste enthält die alte: ersetzen. Sonst (Seite hält nur Bilder in Sichtweite) anhängen
+    if (list.every(function (u) { return now.indexOf(u) >= 0; })) list = now;
+    else now.forEach(function (u) { if (list.indexOf(u) < 0) list.push(u); });
+    var h = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
+    if (!end) { y += Math.max(window.innerHeight * 1.5, h / 10); window.scrollTo(0, y); end = y >= h; }
+    still = list.length === last ? still + 1 : 0; last = list.length;
+    if (list.length >= 2 && end && still >= 3) return done('');
+    if (Date.now() - t0 < 20000) return;
+    if (list.length >= 2) return done('');
+    done([].some.call(document.querySelectorAll('canvas,img[src^="blob:"]'), function (c) { return c.clientWidth >= 250; }) ? 'canvas' : 'none');
+  }, 600);
+}
 /* ---------- Auf den Scan-Seiten ---------- */
 if (window.top !== window.self) return;
 // Seite einlernen (13-einlernen): im Tampermonkey-Menü auf jeder Seite, auch noch nicht eingeschalteten
 if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand(L('Seite einlernen …', 'Teach this site …'), learnStart);
 // Nur auf eingeschalteten Scan-Seiten (Wörter vom Hub, ohne die in den Einstellungen abgeschalteten)
 if (!siteActive(location.href)) return;
+// Tab, in dem der Hub nur die Bildadressen abliest (01b): sonst nichts tun
+if (grabHere()) return;
 var path = '', cur = 0, box = null, imgCount = -1, dirty = false, lastWrite = 0, flashUntil = 0, queued = false, restoring = false, touched = false;
 var bigImgs = [], curA = null, REF = 0.3;
 var savedT = 0, savedA = null;
@@ -1483,12 +1620,11 @@ var STOCK_N = 5, stocking = false;
    Abruf aus dem Hub blockt. Das offene Kapitel ist dabei, solange es nicht fertig gelesen ist. */
 function stockToHub(list) {
   if (!prefs().off) return false;
-  var here = pre[location.origin + path], q = get('mhub_off'), im = get(OFFI), now = Date.now();
+  var here = pre[location.origin + path], q = get('mhub_off'), im = {}, now = Date.now();
   if (here && here.state === 'ok' && cur < 95) list = [here].concat(list);
   if (!list.length) return false;
   list.forEach(function (p) { q[p.url] = now; if (p.imgs && p.imgs.length > 1) im[p.url] = { t: now, i: p.imgs.map(function (u) { return imgAbs(u, p.url); }).filter(Boolean).slice(0, 400) }; });
-  Object.keys(im).sort(function (a, b) { return im[b].t - im[a].t; }).forEach(function (k, i) { if (i >= 30 || now - im[k].t > 2592e5) delete im[k]; });
-  put(OFFI, im); put('mhub_off', q);
+  offiPut(im); put('mhub_off', q);
   return true;
 }
 function loadImgs(list, cb) {
@@ -3707,4 +3843,5 @@ function learnUpdates(cards) {
 })({ GM_getValue: GM_getValue, GM_setValue: GM_setValue, GM_setClipboard: GM_setClipboard,
   GM_xmlhttpRequest: GM_xmlhttpRequest, GM_registerMenuCommand: GM_registerMenuCommand,
   GM_addValueChangeListener: typeof GM_addValueChangeListener === 'function' ? GM_addValueChangeListener : null,
+  GM_openInTab: typeof GM_openInTab === 'function' ? GM_openInTab : null,
   uw: typeof unsafeWindow !== 'undefined' ? unsafeWindow : null });
