@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.60.0
+// @version      3.61.0
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -24,7 +24,7 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
     GM_addValueChangeListener = GM.GM_addValueChangeListener, GM_openInTab = GM.GM_openInTab;
-var VERSION = '3.60.0';
+var VERSION = '3.61.0';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -540,36 +540,44 @@ if (isHub || topMode) {
      Ab 3.59: Liefert die Adresse keine Bilder, erst die Liste vom Knopf ⬇ der Scan-Seite (OFFI), dann der richtige Link
      von der Serienseite (o.page, o.n). st = Status fürs Anzeigen des Grundes (-1 Seite nicht aktiv, 0 nicht erreichbar,
      415 kein Bild), real = tatsächlich benutzte Adresse. */
-  var readImgs = {}, readN = 0;
+  var readImgs = {}, readN = 0, refWay = {};
   var siteOk = function (u) { return /^https?:\/\//.test(u) && siteActive(u); };
   var readKeep = function (imgs, url) {
     if (readN > 4000) { readImgs = {}; readN = 0; }
     imgs.forEach(function (u) { if (!readImgs[u]) readN++; readImgs[u] = url; });
   };
-  var readPage = function (url, cb) {
+  // Ergebnis c = {i: Bildadressen, x: Absätze eines Romans}; nov = die Serie ist im Hub ein Roman
+  var hasC = function (c) { return c.i.length > 1 || c.x.length > 0; };
+  var readPage = function (url, nov, cb) {
     fetchText(url, function (t, fu, st) {
-      if (!t) return cb([], '', st || 0);
-      var doc = null; try { doc = new DOMParser().parseFromString(t, 'text/html'); } catch (e) {}
-      var imgs = chapterImgList(t, doc, url); readKeep(imgs, url);
-      cb(imgs, doc ? doc.title : '', st);
+      if (!t) return cb({ i: [], x: [] }, '', st || 0);
+      var doc = null, c = { i: [], x: [] }; try { doc = new DOMParser().parseFromString(t, 'text/html'); } catch (e) {}
+      if (doc && (nov || isNovelPage(url, doc.title) || docNovel(doc))) c.x = chapterText(doc);
+      if (!c.x.length) { c.i = chapterImgList(t, doc, url); readKeep(c.i, url); }
+      cb(c, doc ? doc.title : '', st);
     }, 30000);
+  };
+  var readKept = function (url, fresh) {
+    var k = get(OFFI)[url]; if (!k || (fresh && !(k.g && Date.now() - k.t < 36e5))) return null;
+    var c = { i: Array.isArray(k.i) ? k.i : [], x: Array.isArray(k.x) ? k.x : [] }; if (!hasC(c)) return null;
+    readKeep(c.i, url); return c;
   };
   var readChapter = function (o) {
     if (!o || typeof o.url !== 'string') return;
-    var fin = function (imgs, title, st, real) { post('MHUB-READOK:' + JSON.stringify({ id: o.id, url: o.url, imgs: imgs, title: title || '', st: st, real: real || '' })); };
-    if (!siteOk(o.url)) return fin([], '', -1);
+    var none = { i: [], x: [] };
+    var fin = function (c, title, st, real) { post('MHUB-READOK:' + JSON.stringify({ id: o.id, url: o.url, imgs: c.i, txt: c.x, title: title || '', st: st, real: real || '' })); };
+    if (!siteOk(o.url)) return fin(none, '', -1);
     // Gerade erst im Tab abgelesen (01b): gleich nehmen
-    var g0 = get(OFFI)[o.url]; if (g0 && g0.g && Array.isArray(g0.i) && g0.i.length > 1 && Date.now() - g0.t < 36e5) { readKeep(g0.i, o.url); return fin(g0.i, '', 200); }
-    readPage(o.url, function (imgs, title, st) {
-      if (imgs.length > 1) return fin(imgs, title, st);
-      var kept = get(OFFI)[o.url];
-      if (kept && Array.isArray(kept.i) && kept.i.length > 1) { readKeep(kept.i, o.url); return fin(kept.i, title, 200); }
-      if (typeof o.page !== 'string' || !(o.n >= 0) || !siteOk(o.page) || hostOf(o.page) !== hostOf(o.url)) return fin([], title, st);
+    var k0 = readKept(o.url, true); if (k0) return fin(k0, '', 200);
+    readPage(o.url, o.nov, function (c, title, st) {
+      if (hasC(c)) return fin(c, title, st);
+      var k1 = readKept(o.url); if (k1) return fin(k1, title, 200);
+      if (typeof o.page !== 'string' || !(o.n >= 0) || !siteOk(o.page) || hostOf(o.page) !== hostOf(o.url)) return fin(none, title, st);
       fetchText(o.page, function (t) {
         var doc = null; try { doc = t ? bindProfile(new DOMParser().parseFromString(t, 'text/html'), o.page) : null; } catch (e) {}
         var hit = doc ? seriesChapters(doc, o.page).filter(function (k) { return Math.abs(k.n - o.n) < 0.001 && k.u !== o.url; })[0] : null;
-        if (!hit) return fin([], title, st);
-        readPage(hit.u, function (im2, t2, st2) { fin(im2, t2, st2, im2.length > 1 ? hit.u : ''); });
+        if (!hit) return fin(none, title, st);
+        readPage(hit.u, o.nov, function (c2, t2, st2) { fin(c2, t2, st2, hasC(c2) ? hit.u : ''); });
       }, 30000);
     });
   };
@@ -578,21 +586,25 @@ if (isHub || topMode) {
     var ref = o && readImgs[o.url], k = 0;
     var fin = function (data, st) { post('MHUB-IMGDATAOK:' + JSON.stringify({ id: o.id, i: o.i, data: data || '', st: st })); };
     if (!ref) return fin('', -1);
-    var refs = [ref, ref.split('/').slice(0, 3).join('/') + '/', ''];
+    var refs = [ref, ref.split('/').slice(0, 3).join('/') + '/', ''], host = hostOf(o.url), w0 = refWay[host];
+    // Welche Herkunft dieser Bildserver zuletzt annahm, zuerst
+    var ord = [0, 1, 2]; if (w0) { ord.splice(ord.indexOf(w0), 1); ord.unshift(w0); }
+    // Hängt eine Anfrage, nach 12 s die nächste Herkunft versuchen (nur die letzte darf länger brauchen)
     (function go() {
-      var rf = refs[k++];
-      GM_xmlhttpRequest({ method: 'GET', url: o.url, responseType: 'blob', timeout: 30000, headers: rf ? { Referer: rf } : {},
+      var wi = ord[k++], rf = refs[wi], more = k < refs.length;
+      GM_xmlhttpRequest({ method: 'GET', url: o.url, responseType: 'blob', timeout: more ? 12000 : 30000, headers: rf ? { Referer: rf } : {},
         onload: function (r) {
           var b = r.response, ty = (b && b.type) || '', page = /^(text\/|application\/(json|xhtml))/.test(ty);
           if (b && b.size > 15e6) return fin('', 413);
           if (r.status !== 200 || !b || !b.size || page) {
-            if (r.status === 404 || r.status === 410 || k >= refs.length) return fin('', r.status === 200 ? 415 : r.status);
+            if (r.status === 404 || r.status === 410 || !more) return fin('', r.status === 200 ? 415 : r.status);
             return go();
           }
+          refWay[host] = wi;
           if (!/^image\//.test(ty)) { var ext = (o.url.split(/[?#]/)[0].match(/\.(webp|png|gif|avif)$/i) || [0, 'jpeg'])[1].toLowerCase(); b = new Blob([b], { type: 'image/' + ext }); }
           var fr = new FileReader(); fr.onload = function () { fin(String(fr.result || ''), 200); }; fr.onerror = function () { fin('', 0); }; fr.readAsDataURL(b);
         },
-        onerror: function () { fin('', 0); }, ontimeout: function () { fin('', 0); } });
+        onerror: function () { fin('', 0); }, ontimeout: function () { if (more) go(); else fin('', 0); } });
     })();
   };
   window.addEventListener('message', function (e) {
@@ -707,7 +719,7 @@ function offiPut(add) {
 var grabS;
 function grabStart(o) {
   var q = (Array.isArray(o.urls) ? o.urls : []).filter(function (x) { return x && typeof x.u === 'string' && siteActive(x.u) && /^https?:\/\//.test(x.u) && CH.test(x.u.toLowerCase()); })
-    .map(function (x) { return { u: x.u.replace(/#.*$/, ''), n: +x.n || 0 }; }).slice(0, 20);
+    .map(function (x) { return { u: x.u.replace(/#.*$/, ''), n: +x.n || 0, v: x.v ? 1 : 0 }; }).slice(0, 20);
   if (!q.length) return;
   if (typeof GM_openInTab !== 'function') return post('MHUB-GRABOK:' + JSON.stringify({ u: q[0].u, n: 0, why: 'notab', left: 0 }));
   if (grabS) grabEnd();
@@ -740,7 +752,7 @@ function grabResult(v) {
   // Nach einem Fehlschlag hört der Tab auf
   grabS.q.shift(); var left = r.why ? 0 : grabS.q.length;
   if (left) grabWait(); else grabEnd();
-  post('MHUB-GRABOK:' + JSON.stringify({ u: r.u, n: r.n || 0, why: r.why || '', title: r.title || '', left: left }));
+  post('MHUB-GRABOK:' + JSON.stringify({ u: r.u, n: r.n || 0, v: r.v || 0, why: r.why || '', title: r.title || '', left: left }));
 }
 /* Auf der Scan-Seite: Ist das der Tab dafür? Nur mit Warteschlange aus dem Hub, eine Seite kann das nicht selbst auslösen */
 function grabHere() {
@@ -772,6 +784,7 @@ function grabPage(j) {
     if (hit) { it.r = 1; j.t = Date.now(); put(GRABQ, j); location.replace(hit.u + '#mhub-grab'); return; }
   }
   var take = function () {
+    if (it.v) return chapterText(document);
     var a = [], b = [];
     try { if (findBox() && bigImgs.length >= 3) a = bigImgs.map(bestSrc); } catch (e) {}
     try { b = chapterImgList(document.documentElement.outerHTML, document, location.href); } catch (e) {}
@@ -781,9 +794,9 @@ function grabPage(j) {
     clearInterval(iv);
     // Hintergrund-Tabs bauen manches nicht auf: dann soll der Hub es sichtbar versuchen
     if (why && document.hidden) return tell({ why: 'hidden' });
-    if (list.length) { var add = {}; add[it.u] = { t: Date.now(), g: 1, i: list.slice(0, 400) }; offiPut(add); }
+    if (list.length) { var add = {}; add[it.u] = it.v ? { t: Date.now(), g: 1, x: list } : { t: Date.now(), g: 1, i: list.slice(0, 400) }; offiPut(add); }
     j.q.shift(); j.t = Date.now(); if (why) j.q = []; put(GRABQ, j);
-    tell({ n: list.length, why: why || '', title: String(document.title || '').slice(0, 90) });
+    tell({ n: list.length, v: it.v || 0, why: why || '', title: String(document.title || '').slice(0, 90) });
     if (j.q.length) return void setTimeout(function () { location.replace(j.q[0].u + '#mhub-grab'); }, 400);
     try { sessionStorage.removeItem('mhub_grab'); } catch (e) {}
     grabNote(L('Fertig. Du kannst diesen Tab schließen.', 'Done. You can close this tab.'));
@@ -791,17 +804,86 @@ function grabPage(j) {
   };
   var iv = setInterval(function () {
     var now = take();
+    // Roman: immer der ganze Text, der längste gewinnt
+    if (it.v) { if (now.length >= list.length) list = now; }
     // Neue Liste enthält die alte: ersetzen. Sonst (Seite hält nur Bilder in Sichtweite) anhängen
-    if (list.every(function (u) { return now.indexOf(u) >= 0; })) list = now;
+    else if (list.every(function (u) { return now.indexOf(u) >= 0; })) list = now;
     else now.forEach(function (u) { if (list.indexOf(u) < 0) list.push(u); });
     var h = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
     if (!end) { y += Math.max(window.innerHeight * 1.5, h / 10); window.scrollTo(0, y); end = y >= h; }
     still = list.length === last ? still + 1 : 0; last = list.length;
-    if (list.length >= 2 && end && still >= 3) return done('');
+    if (list.length >= (it.v ? 1 : 2) && end && still >= 3) return done('');
     if (Date.now() - t0 < 20000) return;
-    if (list.length >= 2) return done('');
-    done([].some.call(document.querySelectorAll('canvas,img[src^="blob:"]'), function (c) { return c.clientWidth >= 250; }) ? 'canvas' : 'none');
+    if (list.length >= (it.v ? 1 : 2)) return done('');
+    done(!it.v && [].some.call(document.querySelectorAll('canvas,img[src^="blob:"]'), function (c) { return c.clientWidth >= 250; }) ? 'canvas' : 'none');
   }, 600);
+}
+/* ---------- Romankapitel: der Text einer Kapitelseite (ab 3.61) ----------
+   Ergebnis: Absätze als reiner Text, nie HTML. „***“ = Trennlinie, „# “ davor = Überschrift; kursiv und fett stehen zwischen
+   Steuerzeichen (1 … 2 und 3 … 4), der Hub setzt sie erst nach dem Maskieren wieder ein. Leere Liste: kein Kapiteltext da.
+   Gefunden wird der kleinste Behälter mit fast allem Text der <p> (Seiten ohne <p>: der Block mit dem meisten eigenen Text,
+   Zeilen an <br>). Kommentare, Navigation, Fußzeile und Empfehlungen zählen nicht. */
+function chapterText(root) {
+  var body = root && (root.body || root); if (!body || !body.querySelectorAll) return [];
+  var B = 'p,h1,h2,h3,h4,h5,h6,hr,li,blockquote,div,td,th,pre,section,article,main';
+  var NO = /^(?:NAV|FOOTER|HEADER|ASIDE|FORM|BUTTON|SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SELECT|TEXTAREA|DIALOG|SVG|IFRAME)$/i;
+  var NOC = /^(?:[a-z0-9_-]*[-_])?(?:comments?|replies|disqus|footer|sidebar|related|recommend(?:ed|ations?)?|breadcrumbs?|mhub)(?:[-_][a-z0-9_-]*)?$/i;
+  var strict = true;
+  var off = function (el) {
+    for (; el && el !== body; el = el.parentElement) {
+      if (NO.test(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+      if (strict && ((el.id || '') + ' ' + (el.getAttribute('class') || '')).split(/\s+/).some(function (c) { return NOC.test(c); })) return true;
+    }
+    return false;
+  };
+  var len = function (el) { return (el.textContent || '').replace(/\s+/g, ' ').trim().length; };
+  var inline = function (el) {
+    var s = '';
+    [].forEach.call(el.childNodes, function (n) {
+      if (n.nodeType === 3) { s += n.nodeValue.replace(/[\u0001-\u0008]/g, '').replace(/\s+/g, ' '); return; }
+      if (n.nodeType !== 1 || NO.test(n.tagName) || n.hidden) return;
+      if (n.tagName === 'BR') { s += '\n'; return; }
+      var t = inline(n), k = /^(?:EM|I|CITE)$/.test(n.tagName) ? ['\u0001', '\u0002'] : /^(?:STRONG|B)$/.test(n.tagName) ? ['\u0003', '\u0004'] : null;
+      // Zeilenumbruch innerhalb von kursiv/fett: pro Zeile neu öffnen, jeder Absatz steht für sich
+      s += k && t.trim() ? t.split('\n').map(function (x) { return x.trim() ? k[0] + x + k[1] : x; }).join('\n') : t;
+    });
+    return s;
+  };
+  var find = function () {
+    var ps = [].filter.call(body.querySelectorAll('p'), function (p) { return len(p) > 1 && !off(p); });
+    var ls = ps.map(len), total = ls.reduce(function (a, b) { return a + b; }, 0);
+    if (total >= 400) {
+      var c = ps[ls.indexOf(Math.max.apply(null, ls))].parentElement;
+      var part = function (el) { var n = 0; ps.forEach(function (p, i) { if (el.contains(p)) n += ls[i]; }); return n; };
+      while (c && c !== body && part(c) < total * 0.75) c = c.parentElement;
+      if (c) return c;
+    }
+    var best = null, bn = 400;
+    [].forEach.call(body.querySelectorAll('div,article,section,main,td,pre,span'), function (el) {
+      var n = 0; [].forEach.call(el.childNodes, function (x) { if (x.nodeType === 3) n += x.nodeValue.trim().length; });
+      if (n > bn && !off(el)) { bn = n; best = el; }
+    });
+    return best;
+  };
+  var box = find(); if (!box) { strict = false; box = find(); } if (!box) return [];
+  var out = [], sum = 0, add = function (s, head) {
+    s.split('\n').forEach(function (x) {
+      x = x.replace(/[ \t\u00a0]+/g, ' ').trim(); var bare = x.replace(/[\u0001-\u0004]/g, '').trim(); if (!bare) return;
+      if (/^(?:[*＊•·~—–_=\-◇◆■□○●☆★#]\s*){3,}$/.test(bare)) { if (out.length && out[out.length - 1] !== '***') out.push('***'); return; }
+      out.push(head ? '# ' + bare : x.charAt(0) === '#' ? '\u200b' + x : x); sum += bare.length;
+    });
+  };
+  var blocks = [].filter.call(box.querySelectorAll(B), function (el) { return !el.querySelector(B); });
+  if (!blocks.length) blocks = [box];
+  blocks.forEach(function (el) {
+    if (el !== box && off(el)) return;
+    if (el.tagName === 'HR') { if (out.length && out[out.length - 1] !== '***') out.push('***'); return; }
+    // Zeile besteht nur aus einem Link (weiter, zurück, Discord): keine Geschichte
+    var as = [].reduce.call(el.querySelectorAll('a'), function (n, a) { return n + len(a); }, 0); if (as && as >= len(el) * 0.9) return;
+    add(inline(el), /^H[1-6]$/.test(el.tagName));
+  });
+  while (out.length && out[out.length - 1] === '***') out.pop();
+  return sum >= 400 && sum <= 600000 ? out.slice(0, 6000) : [];
 }
 /* ---------- Auf den Scan-Seiten ---------- */
 if (window.top !== window.self) return;
