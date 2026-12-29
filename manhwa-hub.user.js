@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Manhwa Hub
 // @namespace    manhwa-hub
-// @version      3.61.0
+// @version      3.61.1
 // @description  Verbindet deine Scan-Seiten mit dem Manhwa Hub: Lesestand, Cover, neue Kapitel, Entdecken
 // @homepageURL  https://github.com/de-joneh/manhwa-hub
 // @updateURL    https://raw.githubusercontent.com/de-joneh/manhwa-hub/main/manhwa-hub.user.js
@@ -24,7 +24,7 @@ var hubMark = !!document.querySelector('[data-mhub]'), isHub = false;
 var GM_getValue = GM.GM_getValue, GM_setValue = GM.GM_setValue, GM_setClipboard = GM.GM_setClipboard,
     GM_xmlhttpRequest = GM.GM_xmlhttpRequest, GM_registerMenuCommand = GM.GM_registerMenuCommand,
     GM_addValueChangeListener = GM.GM_addValueChangeListener, GM_openInTab = GM.GM_openInTab;
-var VERSION = '3.61.0';
+var VERSION = '3.61.1';
 var HUB_DEFAULT = 'https://claude.ai/artifact/8Ntpoy1ewrkkFitaHPioqk';
 var SITES = ['asura', 'thunder'];
 var CH = /(?:^|[^a-z])(?:chapter|chap|ch|kapitel|episode|ep)[-_\/ .]?\d/;
@@ -985,26 +985,43 @@ function showDock(ms, force) {
   if (isChapter()) dockT = setTimeout(hideDock, ms || 3000);
 }
 function hideDock() { if (!isChapter()) return; dock.style.opacity = '0'; dock.style.pointerEvents = 'none'; }
-var lastTap = 0, tapX = 0, tapY = 0, tapMoved = false, singleT = 0;
+var lastTap = 0, tapX = 0, tapY = 0, tapMoved = false, singleT = 0, tapT = 0, tapStop = false, tapShowT = 0, rollN = 0, rollT = 0;
+// Ecke, in der ein Tipp die Leiste holt (am PC macht das die Maus, 04-pc). Einstellung „Leiste bei jedem Tipp“: überall.
+// Hineingezoomt liegt fast jeder Tipp in der Ecke, dann nicht
+function dockZone(t) { return prefs().tapbar || (!zoomedIn() && t.clientX > window.innerWidth * 0.5 && t.clientY > window.innerHeight - 170); }
 function dockShown() { return dock.style.opacity !== '0'; }
 // Tipps auf Links und Knöpfe der Seite gehören der Seite
 function pageControl(el) { return el && el.closest && el.closest('a,button,input,textarea,select,label,[role="button"],[onclick]') && !(reader && reader.contains(el)); }
-window.addEventListener('touchstart', function () { tapMoved = false; }, { passive: true, capture: true });
-window.addEventListener('touchmove', function () { tapMoved = true; }, { passive: true, capture: true });
+// tapStop: der Finger hält nur das rollende Bild an (der Daumen liegt dabei oft genau in der Ecke). Rollen heißt mehrere
+// Scroll-Ereignisse direkt hintereinander; ein einzelnes kommt auch vom Skript selbst. Weiterwischen nimmt den Tipp zurück
+window.addEventListener('scroll', function () { var n = Date.now(); rollN = n - rollT < 60 ? rollN + 1 : 1; rollT = n; }, { passive: true });
+window.addEventListener('touchstart', function () { tapMoved = false; tapT = Date.now(); tapStop = rollN > 3 && tapT - rollT < 100; }, { passive: true, capture: true });
+window.addEventListener('touchmove', function () { tapMoved = true; clearTimeout(singleT); }, { passive: true, capture: true });
 window.addEventListener('touchend', function (e) {
   if (!isChapter() || tapMoved || e.touches.length || dock.contains(e.target)) return;
+  // Lange gehalten ist kein Tipp, und Tipps auf die Frage „In deinen Hub?“ gehören ihr
+  if (Date.now() - tapT > 500 || (e.target.closest && e.target.closest('#mhub-ask'))) return;
   var t = e.changedTouches[0], now = Date.now();
   if (now - lastTap < 350 && Math.abs(t.clientX - tapX) < 40 && Math.abs(t.clientY - tapY) < 40) { lastTap = 0; clearTimeout(singleT); toggleMode(); }
   else {
     lastTap = now; tapX = t.clientX; tapY = t.clientY;
     if (pageControl(e.target)) return;
-    // Einfacher Tipp: kurz abwarten, ob ein zweiter folgt, dann Leiste ein- oder ausblenden
+    // Einfacher Tipp: kurz abwarten, ob ein zweiter folgt, dann Leiste ein- oder ausblenden. Einblenden nur unten rechts, wo
+    // sie sitzt (dockZone), sonst kam sie bei jeder Berührung beim Lesen
     clearTimeout(singleT);
-    singleT = setTimeout(function () { if (!isChapter() || switching) return; if (dockShown()) { clearTimeout(dockT); hideDock(); } else showDock(3000, true); }, 360);
+    var zone = !tapStop && dockZone(t), shown = dockShown();
+    singleT = setTimeout(function () {
+      if (!isChapter() || switching) return;
+      if (shown || dockShown()) { clearTimeout(dockT); hideDock(); } else if (zone) { tapShowT = Date.now(); showDock(3000, true); }
+    }, 360);
   }
 }, { passive: true, capture: true });
 window.addEventListener('dblclick', function (e) { if (isChapter() && !dock.contains(e.target)) toggleMode(); }, true);
-dock.addEventListener('click', function () { if (isChapter()) showDock(3000, true); }, true);
+// Langsamer Doppeltipp in der Ecke: die Leiste ist gerade erst unter dem Finger aufgegangen, der zweite Tipp meint keinen Knopf
+dock.addEventListener('click', function (e) {
+  if (Date.now() - tapShowT < 300) { e.stopPropagation(); e.preventDefault(); return; }
+  if (isChapter()) showDock(3000, true);
+}, true);
 (document.body || document.documentElement).appendChild(dock);
 function flash(t) {
   pill.textContent = t; pill.style.display = 'block'; flashUntil = Date.now() + 2500;
@@ -1227,7 +1244,7 @@ function prepareReader(cb) {
 var DESK = !!(window.matchMedia && matchMedia('(pointer: fine)').matches);
 function prefs() {
   var p = {}; try { p = JSON.parse(GM_getValue('mhub_prefs', '{}')) || {}; } catch (e) {}
-  return { auto: p.auto || 'key', speed: p.speed || 2, wheel: +p.wheel || 1, click: p.click !== false, swipe: p.swipe !== false, preload: p.preload !== false, width: +p.width || 820, endless: p.endless !== false, save: p.save === true, off: !!p.off };
+  return { auto: p.auto || 'key', speed: p.speed || 2, wheel: +p.wheel || 1, click: p.click !== false, swipe: p.swipe !== false, preload: p.preload !== false, width: +p.width || 820, endless: p.endless !== false, save: p.save === true, tapbar: p.tapbar === true, off: !!p.off };
 }
 // Bildbreite im Modus „Nur Bilder“ (Regler im Hub). 1600 heißt: volle Breite
 function applyWidth() {
@@ -1540,6 +1557,13 @@ function hint(dx, tg) {
 // Maßstab = kleinster je gesehener Zoom, weil manche Seiten nicht bei genau 1 starten.
 var zoomBase = (window.visualViewport && window.visualViewport.scale) || 1, multiT = 0;
 if (window.visualViewport) window.visualViewport.addEventListener('resize', function () { var s = window.visualViewport.scale; if (s && s < zoomBase) zoomBase = s; });
+// Beim Laden meldet Chrome kurz einen viel kleineren Maßstab (Seite noch in Desktop-Breite). Der darf nicht als Grundwert bleiben,
+// sonst gilt die Seite dauernd als gezoomt (kein Wischen, keine Leiste). Zoomen geht erst ab der ersten Berührung: dort neu messen
+var zoomCal = false;
+window.addEventListener('touchstart', function () {
+  if (zoomCal) return; zoomCal = true;
+  zoomBase = (window.visualViewport && window.visualViewport.scale) || 1;
+}, { passive: true, capture: true });
 function zoomedIn() {
   var vv = window.visualViewport;
   if (vv && vv.scale) return vv.scale > zoomBase * 1.04;
@@ -1729,7 +1753,9 @@ function stockUp() {
   var done = function () { stocking = false; flash(n ? '⬇ ' + n + L(' Kapitel bereit (', ' chapters ready (') + pics + L(' Bilder)', ' images)') : L('Kein weiteres Kapitel gefunden', 'No further chapter found')); if (stockToHub(urls)) setTimeout(function () { flash(L('Dein Hub speichert sie auch offline', 'Your hub also saves them offline')); }, 2600); };
   (function step() {
     if (!url || n >= STOCK_N) return done();
-    flash('⬇ ' + L('Lade Kapitel ', 'Loading chapter ') + (n + 1) + '/' + STOCK_N + ' …');
+    // Nur der Start klappt die Leiste auf, danach zählt sie still mit (wer nachsehen will, holt sie)
+    var say = '⬇ ' + L('Lade Kapitel ', 'Loading chapter ') + (n + 1) + '/' + STOCK_N + ' …';
+    if (!n) flash(say); else { pill.textContent = say; flashUntil = Date.now() + 15000; }
     whenReady(url, 15000, function (p) {
       if (!p) return done();
       p.keep = true;
@@ -1835,15 +1861,17 @@ function update() {
   if (!isChapter()) return;
   if (restoring || preparing) return;
   var p = measure();
-  if (p < 0) return;
+  if (p < 0) return pillPct();
   var a = anchor();
   var moved = a && (!curA || a.i !== curA.i || Math.abs(a.f - curA.f) > 0.01);
   if (a) curA = a;
   if (p !== cur || moved) { cur = p; dirty = true; save(false); }
   // Noch nicht gespeicherte letzte Stelle (Pause unter 2 s nach dem letzten Speichern) nachholen: der Takt ruft update auf
   else if (dirty) save(false);
-  if (Date.now() > flashUntil) { var pt = '📖 ' + cur + ' %'; if (pill.textContent !== pt) pill.textContent = pt; }
+  pillPct();
 }
+// Prozent in der Leiste, sobald eine Meldung darin abgelaufen ist
+function pillPct() { if (Date.now() > flashUntil) { var pt = '📖 ' + cur + ' %'; if (pill.textContent !== pt) pill.textContent = pt; } }
 // Beim Öffnen an die letzte Stelle springen. Bilder laden nach, deshalb wird kurz nachjustiert,
 // bis die Position stabil ist oder du selbst scrollst.
 // o.force: auch ganz oben/unten (nach dem Neuladen), o.y: Pixel-Stelle, falls es keine Bilder gibt (Textkapitel).
@@ -2575,8 +2603,15 @@ function isKnown(u) {
   if (raw !== knownRaw) { knownRaw = raw; knownSet = {}; try { (JSON.parse(raw) || []).forEach(function (x) { knownSet[canonUrl(x)] = 1; }); } catch (e) {} }
   return !!knownSet[u];
 }
-// Kurzer Hinweis unten in der Leiste, nur auf Scan-Seiten (im Hub gibt es die Leiste nicht)
-function discNote(t) { if (!isHub && !topMode && typeof flash === 'function' && typeof pill !== 'undefined' && pill) flash(t); }
+/* Kurzer Hinweis aus der Hintergrund-Arbeit unten in der Leiste, nur auf Scan-Seiten (im Hub gibt es die Leiste nicht) und nie
+   in Kapiteln: dort klappte jede Meldung die ganze Leiste ins Bild. location zählt mit, weil path nach einem Seitenwechsel
+   ohne Neuladen bis zu 1,2 s hinterherhinkt. Funde stehen ohnehin im Hub. */
+function discNote(t) {
+  // Zuerst der Hub: dort läuft das auch, aber path, pill und flash gibt es nicht (01-hub endet früh)
+  if (isHub || topMode || typeof flash !== 'function' || typeof pill === 'undefined' || !pill) return;
+  if (isChapter() || CH.test(location.pathname.toLowerCase())) return;
+  flash(t);
+}
 // Ergebnis ablegen: den schnellen Eintrag (von der Karte) durch den vollständigen ersetzen, Hervorhebung behalten
 function discStore(url, e) {
   var all = get(DISC), old = all[url];
@@ -2600,7 +2635,6 @@ function runDisc() {
     if (!q.length || document.hidden) { dqBusy = false; if (done) discNote('✓ ' + done + L(' Manhwas für den Hub gemerkt', ' manhwas saved for the hub')); return; }
     // Erst nach dem Abruf aus der Warteschlange nehmen: wird die Seite mittendrin geschlossen, geht nichts verloren
     var c = q[0];
-    if (q.length % 5 === 1) discNote(L('🔎 Entdecke … noch ', '🔎 Discovering … ') + q.length + L('', ' left'));
     enrich(c, function (e) {
       if (e) { discStore(c.url, e); done++; }
       dqPut(dqGet().filter(function (x) { return x.url !== c.url; }));
@@ -3170,11 +3204,12 @@ function seriesCard() {
 }
 
 /* Neue Serie beim Lesen: Erst fragen, ob sie in den Hub soll und bis wohin du schon gelesen hast. Ohne Antwort geht ihr
-   Stand nicht in den Hub (token filtert), die Frage kommt beim nächsten Kapitel wieder. „Nein“ gilt für immer. */
+   Stand nicht in den Hub (token filtert), die Frage kommt beim nächsten Kapitel wieder. „×“ gibt für diese Serie 7 Tage Ruhe,
+   „Nein“ gilt für immer. Wer weiterliest, soll sie nicht im Bild haben: nach einer Bildschirmhöhe geht sie von selbst weg. */
 function askNew() {
   var el = document.getElementById('mhub-ask');
   var url = location.origin + path, key = isChapter() ? seriesKeyOf(url) : '';
-  if (!key || !GM_getValue(LIB, '') || libEntry(key) || newDecision(key) || askOff[key]) { if (el) el.remove(); return; }
+  if (!key || !GM_getValue(LIB, '') || libEntry(key) || newDecision(key) || Date.now() - ((get('mhub_askoff')[key] || {}).t || 0) < 7 * 864e5 || askSeen === path) { if (el) el.remove(); return; }
   if (el && el.getAttribute('data-k') === key) return;
   if (el) el.remove();
   var n = chOf(url), title = slugOfPath(path.toLowerCase()).replace(/[-_]+/g, ' ').replace(/\b\w/g, function (c) { return c.toUpperCase(); });
@@ -3185,7 +3220,7 @@ function askNew() {
   h.textContent = L('Neu: ', 'New: ') + title;
   var x = document.createElement('div'); x.setAttribute('role', 'button'); x.setAttribute('aria-label', L('Später', 'Later')); x.textContent = '×';
   x.style.cssText = 'position:absolute;top:4px;right:10px;font-size:20px;cursor:pointer;color:#9893b0';
-  x.addEventListener('click', function (ev) { ev.stopPropagation(); askOff[key] = 1; el.remove(); });
+  x.addEventListener('click', function (ev) { ev.stopPropagation(); var o = get('mhub_askoff'); o[key] = { t: Date.now() }; put('mhub_askoff', keep(o, 60)); el.remove(); });
   var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0 8px;color:#9893b0;font-size:12.5px';
   row.appendChild(document.createTextNode(L('In deinen Hub? Gelesen bis Kapitel', 'Add to your hub? Read up to chapter')));
   var inp = document.createElement('input'); inp.type = 'number'; inp.inputMode = 'decimal'; inp.min = '0'; inp.step = 'any';
@@ -3203,8 +3238,16 @@ function askNew() {
   el.appendChild(x); el.appendChild(h); el.appendChild(row); el.appendChild(btns);
   ['touchstart', 'touchend', 'click', 'keydown'].forEach(function (t) { el.addEventListener(t, function (ev) { ev.stopPropagation(); }); });
   (document.body || document.documentElement).appendChild(el);
+  askY = null;
 }
-var askOff = {};
+var askSeen = '', askY = null;
+window.addEventListener('scroll', function () {
+  var el = document.getElementById('mhub-ask'); if (!el) return;
+  // Der Sprung an die gemerkte Stelle zählt nicht, und wer gerade die Zahl eintippt, behält die Frage
+  if (restoring || preparing || el.contains(document.activeElement)) { askY = null; return; }
+  if (askY === null) askY = window.scrollY;
+  else if (Math.abs(window.scrollY - askY) > window.innerHeight) { askSeen = path; el.remove(); }
+}, { passive: true });
 
 function copyAll() {
   save(true);
@@ -3266,14 +3309,20 @@ function openChapter() {
   if (sw && Date.now() - sw.t < 15000) {
     GM_setValue('mhub_switch', 'null');
     if (sw.to === 'clean') { quietUntil = Date.now() + 20000; hideDock(); } else showDock(4000);
-  } else showDock(3000);
+  } else {
+    // Beim Öffnen bleibt die Leiste zu. Nur in den ersten drei Kapiteln zeigt sie sich kurz, damit man weiß, wo sie sitzt
+    var hint = +GM_getValue('mhub_dockhint', 0) || 0;
+    clearTimeout(dockT); hideDock();
+    if (hint < 3) GM_setValue('mhub_dockhint', hint + 1);
+    if (hint < 3 || prefs().tapbar) showDock(3000);
+  }
   curA = null;
   savedT = target; savedA = anc;
   var myPath = path;
   prepareReader(function () {
     if (path !== myPath) return;
     if (rl) restore(target, anc, { force: true, quiet: true, fast: true, y: rl.y });
-    else if (target > 2 && target < 95) restore(target, anc); else onScroll();
+    else if (target > 2 && target < 95) restore(target, anc, { quiet: true }); else onScroll();
     slideIn(); setTimeout(prefetchNeighbors, 300);
     asLevel = prefs().speed;
     if (DESK && prefs().auto === 'start') autoStartWhenReady(myPath);
